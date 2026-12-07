@@ -347,7 +347,7 @@ def backfill_new_friend_feed(viewer_id, new_friend_id):
 SILENT_FEED_REASONS = {"fanout", "suggested", "sponsored"}
 
 
-def fetch_friends_posts(entity_id, page_size=10):
+def fetch_friends_posts(entity_id, page_size=10, *, after=None):
     """
     One page of the viewer's fanned-out feed, as (post_id, reason) pairs.
 
@@ -365,11 +365,12 @@ def fetch_friends_posts(entity_id, page_size=10):
     `post_id__in` hydration silently collapsed these duplicates already; what
     it could not do was stop them inflating the reported count.
     """
-    rows = (
-        NewsfeedIndex.objects.filter(bucket=str(entity_id))
-        .limit(int(page_size))
-        .values_list("post_id", "type", "triggered_by")
-    )
+    bucket = NewsfeedIndex.objects.filter(bucket=str(entity_id))
+    if after is not None:
+        # post_id is the first clustering key. Advance past the whole group
+        # of rows for that ID even if the CQL limit cut through the group.
+        bucket = bucket.filter(post_id__gt=after)
+    rows = bucket.limit(int(page_size)).values_list("post_id", "type", "triggered_by")
 
     reasons = {}
     for post_id, row_type, triggered_by in rows:

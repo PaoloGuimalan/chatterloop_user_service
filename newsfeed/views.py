@@ -18,6 +18,7 @@ from django.db.models import (
     Case,
     When,
     IntegerField,
+    FloatField,
     BooleanField,
     F,
 )
@@ -58,7 +59,8 @@ from user.services.connections import ConnectionHelpers
 from user.services.mongohelpers import NotificationService
 from .drf_permissions import AllowsInternalService
 from .services.link_preview import extract_first_url, get_preview, fetch_image
-from .services.post_cards import load_post_cards
+from .services.post_cards import load_post_cards, prefetch_post_cards
+from .services.home_pagination import FRIENDS, HomeFeedCursor, TRENDING_LIMIT
 from .services.comment_mentions import (
     comment_push_route,
     extract_mention_handles,
@@ -100,7 +102,7 @@ from entity.models import Entity
 from django.shortcuts import get_object_or_404
 from django.http import Http404
 from user.utils.blocking import get_blocked_account_ids, is_blocked
-from rest_framework.exceptions import APIException, PermissionDenied
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from entity.ownership import assert_owns
 from entity.permissions import Permission
 from entity.drf_permissions import RequiresPermission
@@ -250,8 +252,138 @@ class NewsfeedView(CommunityPostAccessMixin, APIView):
 
         return reasons
 
+    @staticmethod
+    def _home_cards(entity, connections_list, followed_realm_ids, blocked_account_ids,
+                    candidate_post_ids, source, *, prefetch=True):
+        return (
+            load_post_cards(Post.objects.all(), prefetch=prefetch)
+            .annotate(
+                is_friend=Case(
+                    When(
+                        Q(entity_id__in=connections_list)
+                        | Q(entity_id__in=followed_realm_ids),
+                        then=Value(0.8),
+                    ),
+                    default=Value(0.0),
+                    output_field=FloatField(),
+                ),
+                is_friend_tagged=Case(
+                    When(tagging__entity_id__in=connections_list, then=Value(0.5)),
+                    default=Value(0.0),
+                    output_field=FloatField(),
+                ),
+                is_saved=Exists(
+                    PostSave.objects.filter(post=OuterRef("pk"), entity=entity)
+                ),
+                **viewer_reaction_identity_annotations(entity),
+                entity_reaction=Coalesce(
+                    Subquery(
+                        Reaction.objects.filter(
+                            post=OuterRef("pk"), entity=entity
+                        ).values("emoji_id")[:1]
+                    ),
+                    Value(None),
+                ),
+            )
+            .filter(
+                visible_posts_filter(entity),
+                community_home_filter(entity.id, connections_list),
+                # Moments and thoughts fan out into the same buckets; the
+                # kind list is what decides whether this feed serves them.
+                live_kinds_filter(
+                    FEED_KINDS if source == FRIENDS else TRENDING_KINDS
+                ),
+                post_id__in=candidate_post_ids,
+                deleted_at=None,
+                is_archived=False,
+            )
+            .exclude(entity_id__in=blocked_account_ids)
+            # The bucket is fanned out on write, so a post can sit in it
+            # from before its author narrowed their audience (going
+            # private rewrites existing posts). The filter above is what
+            # keeps those from being served; the bucket row is harmless
+            # once it can never hydrate.
+            .distinct()
+            .order_by(
+                "-is_friend",
+                "-is_friend_tagged",
+                "-score__ranking_score",
+            )
+        )
+
+    def _serialize_home(self, request, posts, feed_rows, connection_ids):
+        feed_reasons = self._resolve_feed_reasons(
+            feed_rows, request.entity, posts=posts, connection_ids=connection_ids,
+        )
+        return PostSerializer(
+            posts,
+            many=True,
+            context={
+                "request": request,
+                "feed_reasons": feed_reasons,
+                "validated_community_comment_reasons": feed_reasons,
+            },
+        ).data
+
+    @staticmethod
+    def _home_rank(post):
+        score = getattr(post, "score", None)
+        ranking = score.ranking_score if score else None
+        # Match PostgreSQL's DESC order, including NULLS FIRST.
+        return (-post.is_friend, -post.is_friend_tagged, ranking is not None,
+                -(ranking or 0), post.pk)
+
+    def _cursor_page(self, request, page_size, connections, following, blocked):
+        entity_id = request.entity.id
+        token = request.query_params.get("cursor")
+        if token is not None:
+            cursor = HomeFeedCursor.load(entity_id, token)
+        else:
+            try:
+                size = int(page_size)
+            except (TypeError, ValueError):
+                raise ValidationError({"page_size": "Enter a number from 1 to 50."})
+            if not 1 <= size <= 50:
+                raise ValidationError({"page_size": "Enter a number from 1 to 50."})
+            cursor = HomeFeedCursor(size)
+
+        def load_trending():
+            return fetch_trending_posts(
+                entity_id, TRENDING_LIMIT, TRENDING_LIMIT,
+                resolved_interest_categories(request.entity),
+            )
+
+        def load_cards(ids, source):
+            return self._home_cards(
+                request.entity, connections, following, blocked, ids, source,
+                prefetch=False,
+            )
+
+        posts, feed_rows, has_more = cursor.read_page(
+            lambda size, after: fetch_friends_posts(entity_id, size, after=after),
+            load_trending,
+            load_cards,
+        )
+        posts.sort(key=self._home_rank)
+        prefetch_post_cards(posts)
+        results = self._serialize_home(request, posts, feed_rows, connections)
+        return Response({
+            "count": len(results),
+            "next": cursor.save(entity_id) if has_more else None,
+            "previous": None,
+            "results": results,
+        })
+
+    @staticmethod
+    def _queue_home_views(entity, viewcache):
+        if viewcache:
+            # The worker also updates interest affinity from these views.
+            RabbitMQClient.publish_on_commit(
+                Queues.SAVE_VIEWCACHE_ENGAGEMENTS,
+                {"entity_id": entity.id, "view_cache": viewcache},
+            )
+
     def post(self, request):
-        user = self.request.user
         entity = self.request.entity
         try:
             page_size = request.query_params.get("page_size", 10)
@@ -268,17 +400,17 @@ class NewsfeedView(CommunityPostAccessMixin, APIView):
             )
             blocked_account_ids = get_blocked_account_ids(entity)
 
-            current_mode = RedisPubSubClient.get_and_toggle_feed_mode(entity.id)
-
             viewcache = request.data.get("viewcache", [])
-            if viewcache:
-                # The worker's handler bumps interest affinity for these views
-                # too, so this one message replaces both calls.
-                RabbitMQClient.publish_on_commit(
-                    Queues.SAVE_VIEWCACHE_ENGAGEMENTS,
-                    {"entity_id": entity.id, "view_cache": viewcache},
+            if request.query_params.get("pagination") == "cursor" or "cursor" in request.query_params:
+                response = self._cursor_page(
+                    request, page_size, connections_list, followed_realm_ids, blocked_account_ids,
                 )
+                # Clients retain the view cache after a rejected page request.
+                self._queue_home_views(entity, viewcache)
+                return response
 
+            current_mode = RedisPubSubClient.get_and_toggle_feed_mode(entity.id)
+            self._queue_home_views(entity, viewcache)
             # {post_id: (type, triggered_by)} for the fanned-out feed, empty
             # for trending. Trending posts have no per-viewer reason to give -
             # nobody put them there, they are simply popular - so they carry no
@@ -307,77 +439,11 @@ class NewsfeedView(CommunityPostAccessMixin, APIView):
                     current_mode = "friends"
                     RedisPubSubClient.update_feed_mode(entity.id, current_mode)
 
-            hydrated_posts = (
-                load_post_cards(Post.objects.all())
-                .annotate(
-                    is_friend=Case(
-                        When(
-                            Q(entity_id__in=connections_list)
-                            | Q(entity_id__in=followed_realm_ids),
-                            then=Value(0.8),
-                        ),
-                        default=Value(0),
-                        output_field=IntegerField(),
-                    ),
-                    is_friend_tagged=Case(
-                        When(tagging__entity_id__in=connections_list, then=Value(0.5)),
-                        default=Value(0),
-                        output_field=IntegerField(),
-                    ),
-                    is_saved=Exists(
-                        PostSave.objects.filter(post=OuterRef("pk"), entity=entity)
-                    ),
-                    **viewer_reaction_identity_annotations(entity),
-                    entity_reaction=Coalesce(
-                        Subquery(
-                            Reaction.objects.filter(
-                                post=OuterRef("pk"), entity=entity
-                            ).values("emoji_id")[:1]
-                        ),
-                        Value(None),
-                    ),
-                )
-                .filter(
-                    visible_posts_filter(entity),
-                    community_home_filter(entity.id, connections_list),
-                    # Moments and thoughts fan out into the same buckets; the
-                    # kind list is what decides whether this feed serves them.
-                    live_kinds_filter(
-                        FEED_KINDS if current_mode == "friends" else TRENDING_KINDS
-                    ),
-                    post_id__in=candidate_post_ids,
-                    deleted_at=None,
-                    is_archived=False,
-                )
-                .exclude(entity_id__in=blocked_account_ids)
-                # The bucket is fanned out on write, so a post can sit in it
-                # from before its author narrowed their audience (going
-                # private rewrites existing posts). The filter above is what
-                # keeps those from being served; the bucket row is harmless
-                # once it can never hydrate.
-                .distinct()
-                .order_by(
-                    "-is_friend",
-                    "-is_friend_tagged",
-                    "-score__ranking_score",
-                )
+            hydrated_posts = self._home_cards(
+                entity, connections_list, followed_realm_ids, blocked_account_ids,
+                candidate_post_ids, current_mode,
             )
-
-            feed_reasons = self._resolve_feed_reasons(
-                feed_rows, entity, posts=hydrated_posts,
-                connection_ids=connections_list,
-            )
-            serialized_result = PostSerializer(
-                hydrated_posts,
-                many=True,
-                context={
-                    "request": request,
-                    "feed_reasons": feed_reasons,
-                    "validated_community_comment_reasons": feed_reasons,
-                },
-            )
-
-            results = serialized_result.data
+            results = self._serialize_home(request, hydrated_posts, feed_rows, connections_list)
             is_page_matched = len(results) == len(candidate_post_ids)
             will_still_paginate = len(results) == int(page_size)
             is_next = will_still_paginate if is_page_matched else None
@@ -390,6 +456,8 @@ class NewsfeedView(CommunityPostAccessMixin, APIView):
                     "results": results,
                 }
             )
+        except APIException:
+            raise
         except Exception as e:
             logger.exception("NewsfeedView.post failed")
             return Response(str(e), status=status.HTTP_500_INTERNAL_SERVER_ERROR)
