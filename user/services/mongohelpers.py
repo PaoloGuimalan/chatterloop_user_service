@@ -255,9 +255,12 @@ class NotificationService:
         )
         return result > 0
 
-    def update_content(self, reaction_id, new_content):
+    def update_content(self, reaction_id, new_content, new_headline=None):
+        fields = {"set__content__details": new_content}
+        if new_headline is not None:
+            fields["set__content__headline"] = new_headline
         result = Notification.objects(referenceID=reaction_id).update(
-            set__content__details=new_content, multi=True
+            **fields, multi=True
         )
         return result > 0
 

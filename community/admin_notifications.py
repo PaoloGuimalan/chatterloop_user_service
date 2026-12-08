@@ -73,7 +73,7 @@ def _notice_id(reference, recipient, kind):
     )
 
 
-def _publish_event(realm, recipient, event, *, personal=False, metadata=None):
+def _publish_event(realm, recipient, event, *, personal=False, metadata=None, message="Community notifications changed"):
     RedisPubSubClient.publish_json(
         f"events_{recipient}",
         {
@@ -83,7 +83,7 @@ def _publish_event(realm, recipient, event, *, personal=False, metadata=None):
             "message": {
                 "status": True,
                 "auth": True,
-                "message": "Community notifications changed",
+                "message": message,
                 "result": {
                     "realm_id": str(realm.pk),
                     "community_entity_id": str(realm.entity_id),

@@ -25,13 +25,14 @@ def notification_description(
     actor_entity_id=None,
     post_author_id=None,
     recipient_id=None,
+    noun="post",
 ):
     """Public notification data; ownership is deliberately absent."""
     subject = "An anonymous member" if is_anonymous else actor_name
     post_label = (
-        "your post"
+        f"your {noun}"
         if recipient_id is None or str(recipient_id) == str(post_author_id)
-        else "a post"
+        else f"a {noun}"
     )
     return {
         "fromUserID": str(
@@ -108,6 +109,22 @@ def notify_community_activity(
                     return
                 anonymous = reaction.is_anonymous
             actor_name = "" if anonymous else get_entity_display_username(actor)
+            is_scene = current.content_type == "scene"
+            activity_verb, activity_headline = verb, headline
+            if is_scene:
+                if notification_type == "post_comment":
+                    activity_verb, activity_headline = (
+                        ("replied to your comment", "Scene Comment Reply")
+                        if headline == "Replied Comment"
+                        else ("commented", "Scene Comment")
+                    )
+                elif notification_type == "post_reaction":
+                    activity_verb, activity_headline = "reacted", "Scene Reaction"
+                elif notification_type == "comment_reaction":
+                    activity_verb, activity_headline = "reacted to your comment", "Scene Comment Reaction"
+                elif notification_type == "comment_mention":
+                    activity_headline = "Scene Comment Mention"
+            noun = "Scene" if is_scene else "post"
             if (
                 str(current.entity_id) == str(realm.entity_id)
                 and current.from_system
@@ -124,18 +141,19 @@ def notify_community_activity(
                     actor_name=actor_name,
                     actor_entity_id=actor.pk,
                     is_anonymous=anonymous,
-                    verb=verb,
+                    verb=activity_verb,
                     post_id=post_id,
                     anchor=anchor,
                     post_author_id=current.entity_id,
                     recipient_id=realm.entity_id,
+                    noun=noun,
                 )
                 record_admin_activity(
                     realm,
                     dict(
                         referenceID=str(reference_id),
                         toUserID=str(realm.entity_id),
-                        content_headline=headline,
+                        content_headline=activity_headline,
                         type=notification_type,
                         **description,
                     ),
@@ -155,17 +173,18 @@ def notify_community_activity(
                     actor_name=actor_name,
                     actor_entity_id=actor.pk,
                     is_anonymous=anonymous,
-                    verb=verb,
+                    verb=activity_verb,
                     post_id=post_id,
                     anchor=anchor,
                     post_author_id=current.entity_id,
                     recipient_id=recipient_id,
+                    noun=noun,
                 )
                 service = NotificationService()
                 notification = dict(
                     referenceID=str(reference_id),
                     toUserID=recipient_id,
-                    content_headline=headline,
+                    content_headline=activity_headline,
                     type=notification_type,
                     **description,
                 )
@@ -198,8 +217,8 @@ def notify_community_activity(
                 payload = activity_payload(
                     [recipient_id],
                     type="community_activity",
-                    title="Community activity",
-                    body="New activity in your community.",
+                    title="Community Scene activity" if is_scene else "Community activity",
+                    body="New activity on a Scene in your community." if is_scene else "New activity in your community.",
                     route=route,
                 )
                 payload["community_post_id"] = post_id

@@ -797,8 +797,8 @@ class EmojisView(APIView):
             return Response(str(e), status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-def _reaction_noun(post):
-    """What a reaction is TO, as the notification words it."""
+def _reaction_kind(post):
+    """Notification type and destination for the reacted-to content."""
     if post.on_feed in (PostKind.MOMENT, PostKind.THOUGHT):
         return post.on_feed
     return "post"
@@ -991,7 +991,8 @@ class PostReactionsView(CommunityPostAccessMixin, APIView):
                     # "post" / "moment" / "thought" - a reaction to a moment
                     # or thought notifies as one, and opens it rather than a
                     # post page (the notification's target type says which).
-                    noun = _reaction_noun(post)
+                    kind = _reaction_kind(post)
+                    noun = "Scene" if post.content_type == "scene" else kind
                     service = NotificationService()
                     service.add_notification(
                         referenceID=new_reaction_id,
@@ -1000,12 +1001,12 @@ class PostReactionsView(CommunityPostAccessMixin, APIView):
                         fromUserID=entity.id,
                         content_headline=f"{noun.capitalize()} Reaction",
                         content_details=f"{get_entity_display_username(entity)} reacted {emoji.emoji_content} to your {noun}.",
-                        type=f"{noun}_reaction",
+                        type=f"{kind}_reaction",
                         isRead=False,
                         # referenceID is the REACTION id - the thing that was
                         # created - so it cannot open anything. The post is what
                         # the reader wants.
-                        target_type=noun,
+                        target_type=kind,
                         target_id=post.post_id,
                     )
 
@@ -1042,7 +1043,7 @@ class PostReactionsView(CommunityPostAccessMixin, APIView):
                         # can't slip a second one through either.
                         cooldown_key=f"reaction:{post.post_id}",
                         cooldown_seconds=settings.PUSH_REACTION_COOLDOWN_SECONDS,
-                        type=f"{noun}_reaction",
+                        type=f"{kind}_reaction",
                         # Same headline/details the stored notification
                         # carries, so the push and the list can't drift apart.
                         title=f"{noun.capitalize()} Reaction",
@@ -1116,11 +1117,14 @@ class PostReactionsView(CommunityPostAccessMixin, APIView):
                 if not handled_community and post.entity.id != entity.id:
                     # Worded by kind like the add path - a hardcoded "post"
                     # here renamed a moment/thought reaction on every swap.
-                    noun = _reaction_noun(post)
+                    kind = _reaction_kind(post)
+                    is_scene = post.content_type == "scene"
+                    noun = "Scene" if is_scene else kind
                     service = NotificationService()
                     service.update_content(
                         reaction_id=reaction.reaction_id,
                         new_content=f"{get_entity_display_username(entity)} reacted {new_emoji.emoji_content} to your {noun}.",
+                        new_headline="Scene Reaction" if is_scene else None,
                     )
 
                     sse_sendToUser = post.entity.id
@@ -1284,21 +1288,25 @@ class CommentReactionsView(CommunityPostAccessMixin, APIView):
         if comment.entity_id == entity.id:
             return
 
+        is_scene = comment.post.content_type == "scene"
+        context = " on a Scene" if is_scene else ""
+        headline = "Scene Comment Reaction" if is_scene else "Comment Reaction"
         details = (
             f"{get_entity_display_username(entity)} reacted "
-            f"{emoji.emoji_content} to your comment."
+            f"{emoji.emoji_content} to your comment{context}."
         )
 
         service = NotificationService()
         if verb == "updated":
-            service.update_content(reaction_id=reaction_id, new_content=details)
+            service.update_content(reaction_id=reaction_id, new_content=details,
+                                   new_headline=headline if is_scene else None)
         else:
             service.add_notification(
                 referenceID=reaction_id,
                 referenceStatus=True,
                 toUserID=comment.entity_id,
                 fromUserID=entity.id,
-                content_headline="Comment Reaction",
+                content_headline=headline,
                 content_details=details,
                 type="comment_reaction",
                 isRead=False,
@@ -1816,6 +1824,7 @@ class CommentsView(CommunityPostAccessMixin, APIView):
                     )
                     return Response("OK", status=status.HTTP_200_OK)
 
+                is_scene = post.content_type == "scene"
                 if replied_to is not None:
                     # `or ""` guards an attachment-only parent, whose text is
                     # None - len(None) used to 500 the whole reply.
@@ -1827,9 +1836,11 @@ class CommentsView(CommunityPostAccessMixin, APIView):
                     )
 
                     if replied_to.entity != entity and post.entity != entity:
+                        reply_headline = "Scene Comment Reply" if is_scene else "Replied Comment"
+                        reply_context = "comment on a Scene" if is_scene else "comment"
                         reply_text = (
                             f"{get_entity_display_username(entity)} replied to your "
-                            f'comment "{truncated_comment}"'
+                            f'{reply_context} "{truncated_comment}"'
                         )
                         service = NotificationService()
                         service.add_notification(
@@ -1843,7 +1854,7 @@ class CommentsView(CommunityPostAccessMixin, APIView):
                             referenceStatus=True,
                             toUserID=replied_to.entity.id,
                             fromUserID=entity.id,
-                            content_headline="Replied Comment",
+                            content_headline=reply_headline,
                             content_details=reply_text,
                             type="post_comment",
                             isRead=False,
@@ -1873,7 +1884,7 @@ class CommentsView(CommunityPostAccessMixin, APIView):
                         push.send_activity(
                             [replied_to.entity.id],
                             type="comment_reply",
-                            title="Replied Comment",
+                            title=reply_headline,
                             body=reply_text,
                             route=comment_push_route(post.post_id, new_comment_id),
                             image_url=_post_push_image(post),
@@ -1883,6 +1894,9 @@ class CommentsView(CommunityPostAccessMixin, APIView):
 
                 else:
                     if post.entity != entity:
+                        noun = "Scene" if is_scene else "post"
+                        headline = f"{noun.capitalize()} Comment"
+                        details = f"{get_entity_display_username(entity)} commented on your {noun}."
                         service = NotificationService()
                         service.add_notification(
                             referenceID=new_comment_id,
@@ -1894,8 +1908,8 @@ class CommentsView(CommunityPostAccessMixin, APIView):
                             referenceStatus=True,
                             toUserID=post.entity.id,
                             fromUserID=entity.id,
-                            content_headline="Post Comment",
-                            content_details=f"{get_entity_display_username(entity)} commented on your post.",
+                            content_headline=headline,
+                            content_details=details,
                             type="post_comment",
                             isRead=False,
                         )
@@ -1908,7 +1922,7 @@ class CommentsView(CommunityPostAccessMixin, APIView):
                             "message": {
                                 "status": True,
                                 "auth": True,
-                                "message": f"{get_entity_display_username(entity)} commented on your post.",
+                                "message": details,
                                 "result": "",
                             },
                             "dateTime": now.isoformat(),
@@ -1925,8 +1939,8 @@ class CommentsView(CommunityPostAccessMixin, APIView):
                             cooldown_key=f"comment:{post.post_id}",
                             cooldown_seconds=settings.PUSH_COMMENT_COOLDOWN_SECONDS,
                             type="post_comment",
-                            title="Post Comment",
-                            body=f"{get_entity_display_username(entity)} commented on your post.",
+                            title=headline,
+                            body=details,
                             route=comment_push_route(post.post_id, new_comment_id),
                             image_url=_post_push_image(post),
                             sender_avatar_url=get_entity_profile_picture(entity),

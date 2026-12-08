@@ -182,8 +182,11 @@ def notify_comment_mentions(comment, author_entity, entities, already_notified_i
     skip = {str(entity_id) for entity_id in already_notified_ids if entity_id}
     skip.add(str(author_entity.id))
 
+    is_scene = comment.post.content_type == "scene"
+    context = " on a Scene" if is_scene else ""
+    headline = "Scene Comment Mention" if is_scene else "Comment Mention"
     mention_text = (
-        f"{get_entity_display_username(author_entity)} mentioned you in a comment."
+        f"{get_entity_display_username(author_entity)} mentioned you in a comment{context}."
     )
     service = NotificationService()
     mentioned_ids = []
@@ -202,7 +205,7 @@ def notify_comment_mentions(comment, author_entity, entities, already_notified_i
             referenceStatus=True,
             toUserID=entity.id,
             fromUserID=author_entity.id,
-            content_headline="Comment Mention",
+            content_headline=headline,
             content_details=mention_text,
             type="comment_mention",
             isRead=False,
@@ -234,7 +237,7 @@ def notify_comment_mentions(comment, author_entity, entities, already_notified_i
     push.send_activity(
         mentioned_ids,
         type="comment_mention",
-        title="Comment Mention",
+        title=headline,
         body=mention_text,
         route=comment_push_route(comment.post_id, comment.comment_id),
         sender_avatar_url=get_entity_profile_picture(author_entity),

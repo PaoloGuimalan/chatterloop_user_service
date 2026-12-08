@@ -7,13 +7,16 @@ from django.utils.timezone import now
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from community import admin_notifications as inbox
-from community.models import Approvals, Invite, Member
+from bot.models import Bot
+from community.models import Approvals, Invite, Member, Realm
+from community.notifications import notify_community_activity
 from community.review_notifications import deliver_review_notices
 from community.tests.notification_memory import NotificationMemory
 from entity.models import Entity, EntityPermission, PermissionCatalogEntry, Role
 from entity.tests.test_realm_role_policy import RealmRolePolicyFixture
-from newsfeed.models import Post, PostTag
+from newsfeed.models import Post, PostTag, Reaction
 from user.ext_models.mongomodels import Notification
+from user.models import Account
 
 
 class ReviewNotificationTests(RealmRolePolicyFixture, TestCase):
@@ -70,6 +73,54 @@ class ReviewNotificationTests(RealmRolePolicyFixture, TestCase):
         self.assertIsNone(row['actor'])
         self.assertNotIn('Hidden caption', str(response.data))
         self.assertEqual(self.get(self.viewer).data['count'], 0)
+
+    def test_first_scene_publication_notifies_only_eligible_tagged_members(self):
+        page = Entity.objects.create(type='realm')
+        Realm.objects.create(entity=page, name='Tagged page', created_by=self.author, type='page')
+        bot = Entity.objects.create(type='bot')
+        Bot.objects.create(entity=bot, handle='scene-tag-bot')
+        inactive = Entity.objects.create(type='bot')
+        Bot.objects.create(entity=inactive, handle='inactive-tag-bot', is_active=False)
+        nonmember = Entity.objects.create(type='bot')
+        Bot.objects.create(entity=nonmember, handle='outside-tag-bot')
+        Account.objects.create(entity=self.viewer, username='tagged-viewer',
+                               email='tagged@example.com', is_verified=True)
+        for entity in (page, bot, inactive):
+            Member.objects.create(realm=self.realm, entity=entity, added_by=self.actor, role=self.reviewer_role)
+        for entity in (self.viewer, page, bot, inactive, nonmember):
+            PostTag.objects.create(post=self.post, entity=entity)
+        self.post.content_type = 'scene'
+        self.post.approval = 1
+        self.decision.action = 'approve'
+        deliver_review_notices(self.decision, self.post, self.realm, first_publication=True)
+
+        tags = [notice for notice in self.memory.rows if notice.type == 'tag_notification']
+        self.assertEqual({notice.toUserID for notice in tags}, {str(entity.pk) for entity in (self.viewer, page, bot)})
+        for notice in tags:
+            self.assertEqual(notice.content.details, 'An anonymous member tagged you in a community Scene.')
+            self.assertEqual(notice.fromUserID, str(self.realm.entity_id))
+            self.assertEqual(notice.target.type, 'post')
+        created = next(notice for notice in self.memory.rows if notice.type == inbox.POST_CREATED)
+        self.assertEqual(created.content.headline, 'New community Scene')
+        reviewed = next(notice for notice in self.memory.rows if notice.type == 'community_post_decision')
+        self.assertEqual(reviewed.content.details, 'Your Scene in the community was approved.')
+
+    def test_scene_reaction_keeps_notification_route_and_anonymous_actor(self):
+        Member.objects.create(realm=self.realm, entity=self.author, added_by=self.actor, role=self.reviewer_role)
+        self.post.content_type = 'scene'
+        self.post.approval = 1
+        self.post.save(update_fields=['content_type', 'approval'])
+        reaction = Reaction.objects.create(post=self.post, entity=self.viewer, is_anonymous=True)
+        with self.captureOnCommitCallbacks(execute=True):
+            notify_community_activity(
+                self.post, self.viewer, reaction.pk, [self.author.pk], notification_type='post_reaction',
+                is_anonymous=True, verb='reacted to a post',
+            )
+        notice = next(notice for notice in self.memory.rows if notice.type == 'post_reaction')
+        self.assertEqual(notice.target.type, 'post')
+        self.assertEqual(notice.fromUserID, str(self.realm.entity_id))
+        self.assertEqual(notice.content.headline, 'Scene Reaction')
+        self.assertEqual(notice.content.details, 'An anonymous member reacted on your Scene in the community.')
 
     def test_current_permission_revocation_removes_inbox_access_and_delivery(self):
         self.reviewer_role.permissions.clear()
