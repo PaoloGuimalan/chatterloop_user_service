@@ -54,7 +54,7 @@ class Variable(models.Model):
 
     Keys in use:
       upload_limits    {feature: {maxMB, types}} - what each upload feature
-                       accepts; clients fetch it on boot
+                       accepts. Moments and Scenes also have maxSeconds.
       upload_transfer  {multipartThresholdMB, partSizeMB, concurrency} - how
                        clients send big files
       reserved_profile_paths  {paths: [name, ...]} - profile link names

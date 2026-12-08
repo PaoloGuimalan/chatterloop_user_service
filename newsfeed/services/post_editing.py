@@ -25,7 +25,7 @@ EDITABLE_POST_FIELDS = frozenset(
     {"caption", "references", "privacy_status", "is_archived"}
 )
 CONTENT_FIELDS = frozenset({"caption", "references"})
-FIXED_MEDIA_TYPES = frozenset({"profile", "cover_photo", "shared_post"})
+FIXED_MEDIA_TYPES = frozenset({"profile", "cover_photo", "shared_post", "scene"})
 logger = logging.getLogger(__name__)
 
 
@@ -129,11 +129,12 @@ def prepare_references(post, requested, account_id, existing):
             added.append(upload)
     removed = [item for item in existing if item.reference_id not in seen_ids]
     if fixed and (removed or added):
-        raise ValidationError(
-            {
-                "references": "Profile, cover and shared post attachments cannot be changed"
-            }
+        message = (
+            "A Scene's video cannot be removed"
+            if post.content_type == "scene"
+            else "Profile, cover and shared post attachments cannot be changed"
         )
+        raise ValidationError({"references": message})
     return kept, added, removed
 
 

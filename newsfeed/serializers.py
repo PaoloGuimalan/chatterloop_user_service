@@ -1,3 +1,4 @@
+from django.db.models import Count
 from rest_framework import serializers
 from .models import (
     Post,
@@ -149,6 +150,20 @@ class RealmPreviewSerializer(serializers.ModelSerializer):
         ]
 
 
+class PostCardListSerializer(serializers.ListSerializer):
+    def to_representation(self, data):
+        posts = list(data.all() if hasattr(data, "all") else data)
+        scene_counts = {post.pk: 0 for post in posts if post.content_type == "scene"}
+        if scene_counts:
+            scene_counts.update(
+                PostSave.objects.filter(post_id__in=scene_counts)
+                .values_list("post_id")
+                .annotate(total=Count("pk"))
+            )
+            self.child.scene_save_counts = scene_counts
+        return super().to_representation(posts)
+
+
 class PostSerializer(CommunityContributionMixin, serializers.ModelSerializer):
     tagging = PostTagSerializer(many=True, read_only=True)
     privacy_entity = PostPrivacySerializer(many=True, read_only=True)
@@ -162,6 +177,17 @@ class PostSerializer(CommunityContributionMixin, serializers.ModelSerializer):
     link_preview = serializers.SerializerMethodField()
     feed_reason = serializers.SerializerMethodField()
     is_edited = serializers.BooleanField(read_only=True)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.content_type == "scene":
+            counts = getattr(self, "scene_save_counts", {})
+            data["saves_count"] = (
+                counts[instance.pk]
+                if instance.pk in counts
+                else instance.saved_post.count()
+            )
+        return data
 
     def get_link_preview(self, obj):
         if self.context.get("suppress_link_previews"):
@@ -200,6 +226,7 @@ class PostSerializer(CommunityContributionMixin, serializers.ModelSerializer):
         fields = "__all__"
 
         read_only_fields = ["is_edited", "approval"]
+        list_serializer_class = PostCardListSerializer
 
 
 class EmojiSerializer(serializers.ModelSerializer):

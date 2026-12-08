@@ -25,6 +25,7 @@ from newsfeed.models import (
     Post,
     PostPrivacy,
     PostReference,
+    PostSave,
     PostScore,
     PostTag,
     PreviewCount,
@@ -56,6 +57,7 @@ class FeedPerformanceTests(unittest.TestCase):
             Emoji,
             PreviewCount,
             PostScore,
+            PostSave,
             Interest,
             PostInterestLink,
         )
@@ -225,3 +227,17 @@ class FeedPerformanceTests(unittest.TestCase):
                 result = PostSerializer(self.cards(10), many=True, context={}).data
         self.assertEqual(len(queries), 6)
         self.assertTrue(all(not item["community"]["is_member"] for item in result))
+
+    def test_scene_save_totals_are_batched_without_changing_ordinary_cards(self):
+        Post.objects.filter(pk__in=["post-0", "post-1"]).update(content_type="scene")
+        PostSave.objects.create(post_id="post-0", entity=self.entities["user"])
+        PostSave.objects.create(post_id="post-0", entity=self.entities["bot"])
+        with patch("newsfeed.serializers.get_preview", return_value=None):
+            with CaptureQueriesContext(connection) as queries:
+                items = PostSerializer(self.cards(10), many=True).data
+        self.assertEqual(items[0]["saves_count"], 2)
+        self.assertEqual(items[1]["saves_count"], 0)
+        self.assertNotIn("saves_count", items[2])
+        save_queries = [query for query in queries if "newsfeed_postsave" in query["sql"]]
+        self.assertEqual(len(save_queries), 1)
+        self.assertEqual(PostSerializer(self.cards(1)[0]).data["saves_count"], 2)

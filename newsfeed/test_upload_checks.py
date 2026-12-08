@@ -13,10 +13,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 from django.test import SimpleTestCase
+from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from diary.views import DiaryCRUDView
 from newsfeed.services import media_release
+from newsfeed.services.post_editing import prepare_references
 from newsfeed.services.media_release import (
     UploadRejected,
     resolve_comment_upload,
@@ -24,6 +26,18 @@ from newsfeed.services.media_release import (
 )
 
 MINE = "https://media.example.invalid/uploads/diaries/acc-1/x/Trip%20plan.pdf"
+
+
+class SceneAttachmentTests(SimpleTestCase):
+    def test_caption_editor_keeps_the_validated_scene_video(self):
+        scene = SimpleNamespace(content_type="scene", is_shared=False)
+        video = SimpleNamespace(reference_id="video", reference="https://media.example.invalid/scene.mp4")
+        self.assertEqual(
+            prepare_references(scene, [{"reference_id": "video"}], "account", [video]),
+            ([video], [], []),
+        )
+        with self.assertRaises(ValidationError):
+            prepare_references(scene, [], "account", [video])
 
 
 def _record(**overrides):
