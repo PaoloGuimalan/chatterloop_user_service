@@ -45,9 +45,11 @@ class AccountSerializer(serializers.ModelSerializer):
         password = validated_data.pop("password", None)
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
+        updated_fields = [*validated_data, "date_updated"]
         if password:
             instance.set_password(password)
-        instance.save()
+            updated_fields.append("password")
+        instance.save(update_fields=updated_fields)
         return instance
 
     def to_representation(self, instance):

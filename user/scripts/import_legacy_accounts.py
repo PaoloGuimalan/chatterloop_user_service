@@ -8,6 +8,7 @@ from django.db import transaction
 from entity.models import Entity
 from core.profile_paths import validate_profile_path
 from ..models import Account, Connection
+from ..services.connection_counts import lock_connection_accounts, update_connection_counts
 
 BACKUP_DIR = r"C:\Users\paulo\Documents\Backups\db_backups\postgres"
 BACKUP_STAMP = "202607050001"
@@ -87,7 +88,6 @@ def import_accounts():
             is_superuser=to_bool(row["is_superuser"]),
             user_type=row["user_type"],
             join_type=row["join_type"],
-            connection_count=int(row["connection_count"]),
             ranking_score=float(row["ranking_score"]),
         )
         entities.append(entity)
@@ -155,3 +155,5 @@ def run():
     with transaction.atomic():
         account_map = import_accounts()
         import_connections(account_map)
+        accounts = lock_connection_accounts(entity.id for entity in account_map.values())
+        update_connection_counts(accounts.values())

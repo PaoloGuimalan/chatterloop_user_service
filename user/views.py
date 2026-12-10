@@ -40,6 +40,11 @@ from django.utils.timezone import make_aware
 from django.utils.timezone import now
 from .ext_models.mongomodels import Message, Conversation, Session
 from .services.mongohelpers import NotificationService, SessionService
+from .services.connection_counts import (
+    get_profile_connection_stats,
+    lock_connection_accounts,
+    update_connection_counts,
+)
 from core.models import TPAuthentication, Update
 from .utils.bcrypt_tools import hash_password
 from .utils.generators import generate_unique_username
@@ -166,7 +171,7 @@ class UserAuthentication(APIView):
 
             is_connection_present = (
                 None
-                if username == self.request.user.username
+                if username == getattr(me, "username", None)
                 else state["is_connection_present"]
             )
             is_connection_handshaked = state["is_connection_handshaked"]
@@ -224,6 +229,12 @@ class UserAuthentication(APIView):
                 email = "..."
                 final_birthdate = None
 
+            connection_stats = None
+            if can_view and isinstance(me, Account) and isinstance(entity, Entity):
+                connection_stats = get_profile_connection_stats(
+                    user, entity, is_owner=str(me.pk) == str(user.pk)
+                )
+
             # Build response JSON matching your example
             data = {
                 "data": {
@@ -261,11 +272,16 @@ class UserAuthentication(APIView):
                     "isBadged": user.is_badged,
                     "isPrivate": user.is_private,
                     "canView": can_view,
+                    "connectionStats": connection_stats,
                     "type": "user",
                 }
             }
 
-            return Response(data, status=status.HTTP_200_OK)
+            return Response(
+                data,
+                status=status.HTTP_200_OK,
+                headers={"Cache-Control": "private, no-store"},
+            )
 
         else:
             # BOTS RESOLVE HERE, BEFORE REALMS.
@@ -986,13 +1002,16 @@ class UserContacts(APIView):
 
             # target_entity was already resolved above (users OR realms).
 
-            if is_blocked(entity, target_entity):
-                return Response(
-                    {"status": False, "message": "You cannot contact this user"},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
-
             with transaction.atomic():
+                accounts = lock_connection_accounts([entity.id, target_entity.id])
+                if is_blocked(entity, target_entity) or any(
+                    not account.is_active for account in accounts.values()
+                ):
+                    return Response(
+                        {"status": False, "message": "You cannot contact this user"},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
                 # First side of the interaction pair: Current User -> Target User
                 conn1 = Connection(
                     connection_id=new_connection_id,
@@ -1116,74 +1135,43 @@ class UserContacts(APIView):
             now = datetime.now()
 
             with transaction.atomic():
-                existing_connection_query = Connection.objects.filter(
+                existing_connection_query = Connection.objects.select_related("action_by").filter(
                     Q(~Q(action_by=entity), involved_entity=entity),
+                    type="single",
                     connection_id=connection_id,
                 )
+                other_users_by_id = {
+                    conn.action_by_id: conn.action_by for conn in existing_connection_query
+                }
+                other_users = list(other_users_by_id.values())
 
-                other_users = []
-
-                if existing_connection_query.exists():
+                if other_users:
+                    participant_ids = [str(entity.id), *other_users_by_id]
+                    accounts = lock_connection_accounts(participant_ids)
                     to_update_query = Connection.objects.filter(
+                        type="single",
                         connection_id=connection_id,
+                        action_by_id__in=participant_ids,
+                        involved_entity_id__in=participant_ids,
                     )
-
-                    for conn in existing_connection_query:
-                        if conn.action_by != entity:
-                            other_users.append(conn.action_by)
-                            to_user_id = conn.action_by.id
-                        if conn.involved_entity != entity:
-                            other_users.append(conn.involved_entity)
-                            to_user_id = conn.involved_entity.id
-
-                    # Remove duplicates if needed
-                    other_users = list(set(other_users))
-
-                    to_update_query.update(status=True)
+                    if not to_update_query.update(status=True):
+                        return Response(
+                            {"message": "You are not allowed to approve connection"},
+                            status=status.HTTP_401_UNAUTHORIZED,
+                        )
+                    to_user_id = other_users[-1].id
+                    update_connection_counts(accounts.values())
+                    # Acceptance settles the follows even when there is no
+                    # notification left to mark as resolved.
+                    for other_user in other_users:
+                        link_follows_for_connection(entity, other_user)
 
                     service = NotificationService()
                     updated = service.update_reference_status(connection_id, True)
 
                     if updated:
-
-                        # Either side of a connection can be a page now, and
-                        # connection_count / email only exist on Account.
-                        # filter().first() instead of get() so a realm side is
-                        # a no-op rather than Account.DoesNotExist.
-                        accepter_update = (
-                            Account.objects.select_for_update()
-                            .filter(entity_id=entity.id)
-                            .first()
-                        )
-                        if accepter_update:
-                            accepter_update.connection_count += 1
-                            accepter_update.save()
-
                         for other_user in other_users:
-                            acceptee_update = (
-                                Account.objects.select_for_update()
-                                .filter(entity_id=other_user.id)
-                                .first()
-                            )
-                            if acceptee_update:
-                                acceptee_update.connection_count += 1
-                                acceptee_update.save()
-
-                            # Accepting implies interest in return, so the
-                            # accepter now follows the requester - and the
-                            # requester's own follow, which may still be
-                            # sitting pending because the accepter is
-                            # private, is approved at the same time.
-                            # Accepting a contact request already answers the
-                            # question a follow request asks, so making them
-                            # approve it twice would be pure friction (and
-                            # would leave a new connection with an empty
-                            # feed). Backfills both buckets itself - which is
-                            # why the explicit symmetric
-                            # backfill_new_friend_feed() calls that used to
-                            # live here are gone: the feed is driven by the
-                            # follow graph now, not by connections.
-                            link_follows_for_connection(entity, other_user)
+                            other_account = accounts.get(str(other_user.id))
 
                             # That may have auto-approved a follow request
                             # this person had open against us, so settle its
@@ -1196,9 +1184,9 @@ class UserContacts(APIView):
                                 to_user_id=entity.id,
                             )
 
-                            if acceptee_update and acceptee_update.email:
+                            if other_account and other_account.email:
                                 emailer.send_contact_accepted_email(
-                                    to_email=acceptee_update.email,
+                                    to_email=other_account.email,
                                     from_entity_id=entity.id,
                                     to_entity_id=other_user.id,
                                     from_username=get_entity_profile_path(entity),
@@ -1250,11 +1238,6 @@ class UserContacts(APIView):
                         )
                         RedisPubSubClient.publish_json_on_commit(
                             f"events_{to_user_id}", data
-                        )
-                    else:
-                        return Response(
-                            {"message": "Notification Error has occured"},
-                            status=status.HTTP_500_INTERNAL_SERVER_ERROR,
                         )
                 else:
                     return Response(
@@ -1318,56 +1301,37 @@ class UserContacts(APIView):
             now = datetime.now()
 
             with transaction.atomic():
-                existing_connection_query = Connection.objects.filter(
+                existing_connection_query = Connection.objects.select_related(
+                    "action_by", "involved_entity"
+                ).filter(
                     Q(Q(action_by=entity) | Q(involved_entity=entity)),
                     type="single",
                     connection_id=connection_id,
                 )
+                entity_id = str(entity.id)
+                other_users_by_id = {}
+                for conn in existing_connection_query:
+                    if conn.action_by_id != entity_id:
+                        other_users_by_id[conn.action_by_id] = conn.action_by
+                    if conn.involved_entity_id != entity_id:
+                        other_users_by_id[conn.involved_entity_id] = conn.involved_entity
+                other_users = list(other_users_by_id.values())
 
-                other_users = []
-
-                if existing_connection_query.exists():
-                    for conn in existing_connection_query:
-                        if conn.action_by != entity:
-                            other_users.append(conn.action_by)
-                            to_entity_id = conn.action_by.id
-                        if conn.involved_entity != entity:
-                            other_users.append(conn.involved_entity)
-                            to_entity_id = conn.involved_entity.id
-
-                    # Remove duplicates if needed
-                    other_users = list(set(other_users))
+                if other_users:
+                    to_entity_id = other_users[-1].id
+                    participant_ids = [entity_id, *other_users_by_id]
+                    accounts = lock_connection_accounts(participant_ids)
                     delete_query = Connection.objects.filter(
                         type="single",
                         connection_id=connection_id,
+                        action_by_id__in=participant_ids,
+                        involved_entity_id__in=participant_ids,
                     )
                     delete_query.delete()
+                    update_connection_counts(accounts.values())
 
                     service = NotificationService()
                     updated = service.update_reference_status(connection_id, True)
-
-                    if updated and not action == "decline":
-                        # Same as the accept path: connection_count lives on
-                        # Account only, so a page side is skipped rather than
-                        # raising Account.DoesNotExist.
-                        accepter_update = (
-                            Account.objects.select_for_update()
-                            .filter(entity_id=entity.id)
-                            .first()
-                        )
-                        if accepter_update:
-                            accepter_update.connection_count -= 1
-                            accepter_update.save()
-
-                        for other_user in other_users:
-                            acceptee_update = (
-                                Account.objects.select_for_update()
-                                .filter(entity_id=other_user.id)
-                                .first()
-                            )
-                            if acceptee_update:
-                                acceptee_update.connection_count -= 1
-                                acceptee_update.save()
 
                     if updated and action == "decline":
                         notifHeadline = "Declined Request"
@@ -1802,9 +1766,9 @@ class UserAccountManagement(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            for field in editable_fields:
-                if field in data:
-                    setattr(account, field, data[field])
+            updated_fields = [field for field in editable_fields if field in data]
+            for field in updated_fields:
+                setattr(account, field, data[field])
 
             narrowed_posts = 0
 
@@ -1813,7 +1777,7 @@ class UserAccountManagement(APIView):
             # is still public, which is the exact state the toggle exists to
             # prevent.
             with transaction.atomic():
-                account.save()
+                account.save(update_fields=[*updated_fields, "date_updated"])
 
                 if not was_private and account.is_private:
                     # Going private narrows the existing PUBLIC back
@@ -1847,8 +1811,7 @@ class UserAccountManagement(APIView):
     def delete(self, request):
         try:
             account = self.request.user
-            entity = self.request.entity
-            delete_account(account, entity)
+            delete_account(account)
 
             return Response(
                 {"status": True, "message": "Account deleted"},
@@ -2016,7 +1979,7 @@ class CodeVerification(APIView):
 
                 user = ver.user
                 user.is_verified = True
-                user.save()
+                user.save(update_fields=["is_verified", "date_updated"])
 
                 # The address is proven now - not at registration, or anyone
                 # could sign up with someone else's email and see what they
@@ -2238,7 +2201,7 @@ class PublicAccountDeletion(APIView):
         DeletionChallenge.clear_code(email)
 
         try:
-            delete_account(account, account.entity)
+            delete_account(account)
         except Exception as e:
             logger.exception("PublicAccountDeletion._confirm failed")
             return Response(
@@ -2415,12 +2378,14 @@ class BlockedUserList(APIView):
             target = get_object_or_404(Entity, id=target_id)
 
             with transaction.atomic():
+                accounts = lock_connection_accounts([entity.id, target.id])
                 Block.objects.get_or_create(blocker=entity, blocked=target)
 
                 Connection.objects.filter(
                     Q(action_by=entity, involved_entity=target)
                     | Q(action_by=target, involved_entity=entity)
                 ).delete()
+                update_connection_counts(accounts.values())
 
                 Invite.objects.filter(
                     Q(created_by=entity, target_entity=target)

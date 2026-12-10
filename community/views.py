@@ -589,6 +589,11 @@ class FollowRealmView(APIView):
                 message = "Follow request approved"
 
                 if handled:
+                    # Refresh the requester's profile even if the separate
+                    # activity notification cannot be delivered.
+                    publish_profile_relationship_update(
+                        follower.id, entity.id, "follow_request_approved"
+                    )
                     self._notify_request_approved(entity, follower)
                 else:
                     message = "Follow request already settled"
@@ -647,11 +652,6 @@ class FollowRealmView(APIView):
                 },
             )
 
-            # If they are still sitting on this profile, its button says
-            # "Requested" and its feed is empty - both now wrong.
-            publish_profile_relationship_update(
-                follower.id, followee.id, "follow_request_approved"
-            )
         except Exception as err:
             logger.exception("Failed to send follow approval notification")
 

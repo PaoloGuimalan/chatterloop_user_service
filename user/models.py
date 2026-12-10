@@ -90,6 +90,14 @@ class Account(models.Model):
     connection_count = models.IntegerField(default=0)
     ranking_score = models.FloatField(default=0.0, db_index=True)
 
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(connection_count__gte=0),
+                name="account_connection_count_nonnegative",
+            )
+        ]
+
     def is_authenticated(self):
         return True
 

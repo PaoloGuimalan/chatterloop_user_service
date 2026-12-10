@@ -6,7 +6,7 @@ from rest_framework import status
 from django.db.models import Count, Q, OuterRef, Subquery, Value, FloatField
 from django.db.models.functions import Coalesce
 from django.db import transaction
-from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.exceptions import ValidationError
 from .encryption import validate_entry_encryption
@@ -20,7 +20,6 @@ from django.shortcuts import get_object_or_404
 from .serializers import EntrySerializer, TagSerializer, MoodSerializer
 from django.utils import timezone
 from datetime import datetime
-from entity.services.follows import get_profile_relationship_state
 from newsfeed.services.media_release import (
     UploadRejected,
     attach_upload,
@@ -36,49 +35,20 @@ class Pagination(PageNumberPagination):
     page_size_query_param = "page_size"
 
 
-class DiaryTotalView(APIView):
+class DiaryContentView(APIView):
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response["Cache-Control"] = "no-store"
+        return response
 
-    def get_permissions(self):
-        if self.request.method in ["GET"]:
-            return [AllowAny()]
-        return super().get_permissions()
 
-    def get_authenticators(self):
-        """
-        VIEW LEVEL FIX: If a guest visits without an 'x-access-token' header,
-        completely strip the authentication class out of this execution thread.
-        This stops the custom backend from throwing "Token not defined" errors!
-        """
-        if self.request.method in ["GET"]:
-            token = self.request.headers.get("x-access-token")
-            if not token:
-                return ()  # Returns an empty tuple, bypassing your custom backend entirely for guests!
+class DiaryTotalView(DiaryContentView):
+    permission_classes = [IsAuthenticated]
 
-        return super().get_authenticators()
-
-    pagination_class = Pagination
-
-    def get(self, request, username):
-        user = self.request.user
-        entity = getattr(self.request, "entity", None)
+    def get(self, request):
+        current_user = request.user
 
         try:
-            current_user = Account.objects.get(username=username)
-
-            state = get_profile_relationship_state(entity, current_user.entity)
-            can_view = state["can_view"]
-
-            if not can_view:
-                return Response(
-                    {
-                        "user": current_user.username,
-                        "total_entries": 0,
-                        "latest_entry": None,
-                        "top_tags": [],
-                    },
-                    status=status.HTTP_200_OK,
-                )
-
             limit_tags = 3
             query_set = Entry.objects.filter(account=current_user)
 
@@ -130,13 +100,6 @@ class DiaryTotalView(APIView):
         except Exception as ex:
             logger.exception("DiaryTotalView.get failed")
             return Response(str(ex), status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-
-class DiaryContentView(APIView):
-    def finalize_response(self, request, response, *args, **kwargs):
-        response = super().finalize_response(request, response, *args, **kwargs)
-        response["Cache-Control"] = "no-store"
-        return response
 
 
 class DiaryListView(DiaryContentView):

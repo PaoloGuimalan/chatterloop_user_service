@@ -1,6 +1,7 @@
 import uuid
 
 from django.test import TestCase
+from django.urls import Resolver404, resolve
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from diary.models import Entry
@@ -164,6 +165,44 @@ class DiaryTagAffinityBumpTests(TestCase):
         self.assertEqual(override.effect, PermissionEffect.GRANT)
 
 
+class DiarySummaryPrivacyTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = _make_account()
+        cls.visitor = _make_account()
+        entry = Entry.objects.create(
+            account=cls.owner,
+            title="Private entry",
+            content="Private content",
+            entry_date="2026-01-03",
+            is_private=True,
+        )
+        entry.tags.add(Interest.objects.create(name="Private topic"))
+
+    def test_guest_cannot_get_diary_summary(self):
+        request = APIRequestFactory().get("/api/diary/total/")
+        response = DiaryTotalView.as_view()(request)
+
+        self.assertIn(response.status_code, (401, 403))
+        self.assertNotIn("total_entries", response.data)
+
+    def test_summary_uses_the_authenticated_account(self):
+        route = resolve("/total/", urlconf="diary.urls")
+        request = APIRequestFactory().get(
+            "/api/diary/total/", {"username": self.owner.username}
+        )
+        force_authenticate(request, user=self.visitor)
+        response = route.func(request, **route.kwargs)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["user"], self.visitor.username)
+        self.assertEqual(response.data["total_entries"], 0)
+
+    def test_handle_based_diary_summary_route_is_removed(self):
+        with self.assertRaises(Resolver404):
+            resolve(f"/total/{self.owner.username}/", urlconf="diary.urls")
+
+
 class DiaryTopTagsRankingTests(TestCase):
     def test_top_tags_ranked_by_personal_affinity_not_raw_count(self):
         account = _make_account()
@@ -193,10 +232,13 @@ class DiaryTopTagsRankingTests(TestCase):
             entity_id=account.entity_id, interest=frequent_tag, score=1.0
         )
 
-        request = APIRequestFactory().get(f"/api/diary/total/{account.username}/")
-        response = DiaryTotalView.as_view()(request, username=account.username)
+        request = APIRequestFactory().get("/api/diary/total/")
+        force_authenticate(request, user=account)
+        response = DiaryTotalView.as_view()(request)
         response.render()
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "no-store")
+        self.assertEqual(response.data["total_entries"], 3)
         names = [tag["name"] for tag in response.data["top_tags"]]
         self.assertEqual(names, ["Favorite", "Frequent"])

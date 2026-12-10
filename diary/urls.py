@@ -13,7 +13,7 @@ urlpatterns = [
     path("entry/", views.DiaryCRUDView.as_view(), name="diary-crud"),
     path("entry/<str:entry_id>/", views.DiaryCRUDView.as_view(), name="diary-get"),
     path("entries/", views.DiaryListView.as_view(), name="diary-list"),
-    path("total/<str:username>/", views.DiaryTotalView.as_view(), name="diary-total"),
+    path("total/", views.DiaryTotalView.as_view(), name="diary-total"),
     path("moods/", views.MoodListView.as_view(), name="diary-moods"),
     path("tags/", views.TagListView.as_view(), name="diary-tags"),
 ]

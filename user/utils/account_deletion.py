@@ -1,10 +1,12 @@
 import secrets
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils.timezone import now
 
 from ..models import Connection, Verification
 from ..ext_models.mongomodels import Message, Notification, Session
+from ..services.connection_counts import lock_connection_accounts, update_connection_counts
 from user_service.services.redis import RedisPubSubClient
 
 
@@ -136,7 +138,26 @@ class DeletionChallenge:
         return count <= cls.LOOKUP_MAX_PER_IP
 
 
-def delete_account(account, entity):
+def _lock_retiring_contact_accounts(entity, contact_rows):
+    def participant_ids():
+        return {str(entity.id)} | {
+            side
+            for pair in contact_rows.values_list("action_by_id", "involved_entity_id")
+            for side in pair
+        }
+
+    while True:
+        # If a new pair appeared while acquiring the locks, roll back this
+        # savepoint and acquire the complete set in the same order as put/delete.
+        with transaction.atomic():
+            expected = participant_ids()
+            accounts = lock_connection_accounts(expected)
+            if participant_ids().issubset(expected):
+                return accounts
+            transaction.set_rollback(True)
+
+
+def delete_account(account):
     """
     Anonymizes the account in place rather than hard-deleting the row.
     Most owned content (Realm.created_by, Post.user, Comment.user, ...)
@@ -166,7 +187,7 @@ def delete_account(account, entity):
     from entity.services.encryption import retire_account_configurations
     from user.models import Account
 
-    account_id = account.id
+    entity = account.entity
 
     # What the account's files belonged to, gathered BEFORE anything is
     # deleted: afterwards the soft-delete filters no longer match these rows,
@@ -208,10 +229,14 @@ def delete_account(account, entity):
                 }
             )
 
+    contact_rows = Connection.objects.filter(Q(action_by=entity) | Q(involved_entity=entity))
     with transaction.atomic():
         # The same existing owner row serializes configuration writes, including
         # first setup. A waiting writer must observe the deactivated account.
-        account = Account.objects.select_for_update().get(pk=account.pk)
+        accounts = _lock_retiring_contact_accounts(entity, contact_rows)
+        account = accounts.get(str(entity.id))
+        if account is None:
+            raise Account.DoesNotExist
         retire_account_configurations(account)
         Post.objects.filter(entity=entity, deleted_at__isnull=True).update(
             deleted_at=now(), deleted_by=entity
@@ -238,8 +263,8 @@ def delete_account(account, entity):
         Invite.objects.filter(target_entity=entity).delete()
         Invite.objects.filter(created_by=entity).delete()
 
-        Connection.objects.filter(action_by=entity).delete()
-        Connection.objects.filter(involved_entity=entity).delete()
+        contact_rows.delete()
+        update_connection_counts(accounts.values())
 
         Verification.objects.filter(user=account).delete()
 
