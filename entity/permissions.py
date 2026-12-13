@@ -26,6 +26,7 @@ class Permission:
 
     # --- Global-scope capabilities (revocable per-entity regardless of realm) ---
     MESSAGES_SEND = "messages.send"
+    MOBILE_MAP_FEED_ACCESS = "map.feed.mobile.access"
     MESSAGES_REACT = "messages.react"
     CONVERSATIONS_CREATE = "conversations.create"
     POSTS_CREATE = "posts.create"
@@ -110,6 +111,7 @@ class Permission:
 
     GLOBAL_SCOPED = {
         MESSAGES_SEND,
+        MOBILE_MAP_FEED_ACCESS,
         MESSAGES_REACT,
         CONVERSATIONS_CREATE,
         POSTS_CREATE,

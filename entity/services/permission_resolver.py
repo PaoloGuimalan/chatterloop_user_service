@@ -1,8 +1,9 @@
 from django.db.models import Q
 from django.utils.timezone import now
 
+from core.models import Variable
 from entity.models import EntityPermission
-from entity.permissions import GLOBAL_PLATFORM_DEFAULT, PermissionEffect
+from entity.permissions import GLOBAL_PLATFORM_DEFAULT, Permission, PermissionEffect
 from entity.roles import realm_owner_role_id
 from entity.services.permission_applicability import permission_applies, permission_realm_types
 from entity.services.permission_catalog_cache import (
@@ -61,7 +62,7 @@ def _active_override(entity, permission, realm=None, context=None):
 def has_permission(entity, permission, realm=None, *, fresh=False, context=None) -> bool:
     """
     Resolution priority (highest to lowest):
-      1. The realm's immutable Owner holds all active realm capabilities.
+      1. Immutable realm ownership or an open mobile Map rollout.
       2. Explicit EntityPermission deny/grant for the exact scope.
       3. Entity-type default (entity_type-scoped) OR role-derived default
          (realm-scoped) OR platform default (global-scoped).
@@ -93,6 +94,14 @@ def has_permission(entity, permission, realm=None, *, fresh=False, context=None)
         raise ValueError(f"{permission!r} is {scope}-scoped and cannot take a realm")
     if scope == "realm" and realm is None:
         raise ValueError(f"{permission!r} is realm-scoped and requires a realm")
+
+    if permission == Permission.MOBILE_MAP_FEED_ACCESS:
+        account = getattr(entity, "users", None)
+        if account is not None and account.is_active:
+            features = Variable.objects.filter(key="features").values_list("value", flat=True).first()
+            mobile_map = features.get("mobile_map_feed") if isinstance(features, dict) else None
+            if isinstance(mobile_map, dict) and mobile_map.get("enable") is True:
+                return True
 
     if scope == 'realm':
         if fresh:

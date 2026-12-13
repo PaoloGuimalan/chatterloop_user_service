@@ -59,6 +59,7 @@ class Variable(models.Model):
                        clients send big files
       reserved_profile_paths  {paths: [name, ...]} - profile link names
                               reserved across web and native clients
+      features        {feature: {enable: bool}} - runtime feature rollout
     """
 
     key = models.CharField(max_length=100, primary_key=True)
