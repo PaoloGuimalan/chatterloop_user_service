@@ -227,6 +227,7 @@ INSTALLED_APPS = [
     "notes",
     "entity",
     "bot",
+    "maps",
 ]
 
 # Silk profiles every request and stores request/response bodies, so it is a

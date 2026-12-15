@@ -35,6 +35,7 @@ urlpatterns = [
                 path("realm/", include("community.urls", namespace="api-community")),
                 path("entity/", include("entity.urls", namespace="api-entity")),
                 path("interests/", include("interests.urls", namespace="api-interests")),
+                path("maps/", include("maps.urls", namespace="api-maps")),
             ]
         ),
     ),
