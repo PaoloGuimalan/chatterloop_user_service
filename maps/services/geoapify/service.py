@@ -47,10 +47,15 @@ _TURN_MANEUVERS = {
     "turn_left", "turn_right", "slight_left", "slight_right", "sharp_left",
     "sharp_right", "u_turn", "exit_left", "exit_right", "roundabout",
 }
+_ROAD_MODES = (
+    "drive", "bus", "light_truck", "medium_truck", "truck",
+    "heavy_truck", "long_truck", "truck_dangerous_goods",
+)
+_TRANSIT_MODES = ("transit", "approximated_transit")
 
 
 def _no_route():
-    return MapsServiceError("no_route", "No driving route was found between those points.", 404)
+    return MapsServiceError("no_route", "No route was found between those points for the selected mode.", 404)
 
 
 def _invalid_response():
@@ -108,13 +113,22 @@ def _step(step, coordinate_count):
 
 class GeoapifyService:
     name = "Geoapify"
+    default_directions_mode = "drive"
+    directions_modes = _ROAD_MODES + (
+        "walk", "hike", "bicycle", "mountain_bike", "road_bike", "motorcycle", "scooter",
+    ) + _TRANSIT_MODES
+    avoidance_modes = {
+        "tolls": _ROAD_MODES,
+        "ferries": directions_modes,
+        "highways": _ROAD_MODES,
+    }
 
     def __init__(self, key):
         self._key = key
 
-    def _request(self, endpoint, params):
+    def _request(self, endpoint, params, *, credits=1):
         quota = GeoapifyQuota()
-        quota.reserve()
+        quota.reserve(credits)
         try:
             response = requests.get(
                 f"{_API_URL}/{endpoint}",
@@ -162,16 +176,17 @@ class GeoapifyService:
             raise _invalid_response() from None
         return {"places": places, "attribution": _ATTRIBUTION}
 
-    def get_directions(self, origin, destination, purpose="preview"):
+    def get_directions(self, origin, destination, purpose="preview", mode=default_directions_mode, avoid=()):
         waypoints = "|".join(f"{point['latitude']},{point['longitude']}" for point in (origin, destination))
-        recommended = self._get_route(waypoints, "balanced")
+        recommended = self._get_route(waypoints, mode, "balanced", avoid)
         alternatives = []
-        if purpose == "preview":
-            for preference in ("short", "less_maneuvers"):
-                if preference == "less_maneuvers" and recommended["turn_count"] == 0:
-                    break
+        if purpose == "preview" and mode not in _TRANSIT_MODES:
+            preferences = ("short",)
+            if mode in _ROAD_MODES and recommended["turn_count"]:
+                preferences += ("less_maneuvers",)
+            for preference in preferences:
                 try:
-                    candidate = self._get_route(waypoints, preference)
+                    candidate = self._get_route(waypoints, mode, preference, avoid)
                 except MapsServiceError as exc:
                     # A usable primary route can still be returned at the provider limit.
                     if exc.code == "no_route":
@@ -203,15 +218,18 @@ class GeoapifyService:
             "alternatives": alternatives,
         }
 
-    def _get_route(self, waypoints, preference):
-        data, quota = self._request("routing", {
+    def _get_route(self, waypoints, mode, preference, avoid):
+        params = {
             "waypoints": waypoints,
-            "mode": "drive",
+            "mode": mode,
             "type": preference,
             "details": "instruction_details",
             "format": "geojson",
             "units": "metric",
-        })
+        }
+        if avoid:
+            params["avoid"] = "|".join(avoid)
+        data, quota = self._request("routing", params, credits=1 + len(avoid))
         try:
             features = _list(data["features"])
             if not features:

@@ -16,7 +16,8 @@ _REQUESTS_PER_SECOND = 4
 
 _RESERVE = """
 local credits = tonumber(redis.call('GET', KEYS[1]) or '0')
-if credits >= tonumber(ARGV[1]) then
+local cost = tonumber(ARGV[5])
+if credits + cost > tonumber(ARGV[1]) then
     return tonumber(ARGV[3])
 end
 
@@ -29,7 +30,7 @@ end
 
 redis.call('ZADD', KEYS[2], now, ARGV[4])
 redis.call('EXPIRE', KEYS[2], 2)
-redis.call('INCR', KEYS[1])
+redis.call('INCRBY', KEYS[1], cost)
 redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]) + 60)
 return 0
 """
@@ -45,7 +46,7 @@ class GeoapifyQuota:
         self.daily_key = cache.make_key(f"maps:{{geoapify}}:credits:{now.date()}")
         self.recent_key = cache.make_key("maps:{geoapify}:recent")
 
-    def reserve(self):
+    def reserve(self, credits):
         try:
             retry_after = self.connection.eval(
                 _RESERVE, 2, self.daily_key, self.recent_key,
@@ -53,6 +54,7 @@ class GeoapifyQuota:
                 _REQUESTS_PER_SECOND,
                 self.seconds_to_reset,
                 uuid4().hex,
+                credits,
             )
         except RedisError:
             raise MapsServiceError("unavailable", "Map requests are temporarily unavailable.", 503) from None

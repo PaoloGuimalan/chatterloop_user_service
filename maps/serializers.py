@@ -2,6 +2,8 @@ from math import isfinite
 
 from rest_framework import serializers
 
+from .services import DEFAULT_DIRECTIONS_MODE, DIRECTIONS_AVOIDANCE_MODES, DIRECTIONS_MODES
+
 
 def _finite_coordinate(value):
     if not isfinite(value):
@@ -22,3 +24,20 @@ class DirectionsSerializer(serializers.Serializer):
     origin = CoordinateSerializer()
     destination = CoordinateSerializer()
     purpose = serializers.ChoiceField(choices=("preview", "reroute"), default="preview")
+    mode = serializers.ChoiceField(choices=DIRECTIONS_MODES, default=DEFAULT_DIRECTIONS_MODE)
+    avoid = serializers.ListField(
+        child=serializers.ChoiceField(choices=tuple(DIRECTIONS_AVOIDANCE_MODES)),
+        default=list,
+        max_length=len(DIRECTIONS_AVOIDANCE_MODES),
+    )
+
+    def validate(self, attrs):
+        mode = attrs["mode"]
+        avoid = list(dict.fromkeys(attrs["avoid"]))
+        unsupported = [option for option in avoid if mode not in DIRECTIONS_AVOIDANCE_MODES[option]]
+        if unsupported:
+            raise serializers.ValidationError({
+                "avoid": f"Unsupported for {mode}: {', '.join(unsupported)}.",
+            })
+        attrs["avoid"] = avoid
+        return attrs

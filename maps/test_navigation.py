@@ -139,8 +139,11 @@ class MapsNavigationTests(TestCase):
             self.get.call_args.kwargs["params"]["waypoints"], "14.5835,120.9799|14.535,120.982",
         )
         self.assertEqual(self.get.call_args.kwargs["params"]["type"], "balanced")
+        self.assertEqual(self.get.call_args.kwargs["params"]["mode"], "drive")
+        self.assertNotIn("avoid", self.get.call_args.kwargs["params"])
         self.get.assert_called_once()
         self.redis.eval.assert_called_once()
+        self.assertEqual(self.redis.eval.call_args.args[-1], 1)
         self.redis.incrby.assert_called_once_with(self.redis.eval.call_args.args[2], 1)
 
     def test_preview_returns_distinct_options_with_measured_reasons(self):
@@ -152,7 +155,9 @@ class MapsNavigationTests(TestCase):
         fewer_turns["geometry"]["coordinates"][0].insert(1, [120.984, 14.55])
         self.get.side_effect = [_route_response(route) for route in (_ROUTE, short, fewer_turns)]
 
-        response = self.client.post("/directions", _WAYPOINTS, format="json")
+        response = self.client.post(
+            "/directions", {**_WAYPOINTS, "avoid": ["tolls", "ferries", "highways"]}, format="json",
+        )
 
         self.assertEqual(response.status_code, 200)
         result = response.json()
@@ -171,7 +176,42 @@ class MapsNavigationTests(TestCase):
             [call.kwargs["params"]["type"] for call in self.get.call_args_list],
             ["balanced", "short", "less_maneuvers"],
         )
-        self.assertEqual(self.redis.eval.call_count, 3)
+        self.assertEqual(
+            [call.kwargs["params"]["avoid"] for call in self.get.call_args_list],
+            ["tolls|ferries|highways"] * 3,
+        )
+        self.assertEqual([call.args[-1] for call in self.redis.eval.call_args_list], [4, 4, 4])
+
+    def test_walking_preview_uses_only_walking_and_supported_preferences(self):
+        self.set_response({"features": [_ROUTE]})
+        response = self.client.post(
+            "/directions", {**_WAYPOINTS, "mode": "walk", "avoid": ["ferries", "ferries"]}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [
+                (params["mode"], params["type"], params["avoid"])
+                for params in (call.kwargs["params"] for call in self.get.call_args_list)
+            ],
+            [("walk", "balanced", "ferries"), ("walk", "short", "ferries")],
+        )
+        self.assertEqual([call.args[-1] for call in self.redis.eval.call_args_list], [2, 2])
+
+    def test_transit_preview_and_cycling_reroute_each_make_one_call(self):
+        self.set_response({"features": [_ROUTE]})
+        for mode, purpose in (("transit", "preview"), ("bicycle", "reroute")):
+            with self.subTest(mode=mode):
+                self.get.reset_mock()
+                response = self.client.post(
+                    "/directions", {**_WAYPOINTS, "mode": mode, "purpose": purpose}, format="json",
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["alternatives"], [])
+                self.get.assert_called_once()
+                self.assertEqual(self.get.call_args.kwargs["params"]["mode"], mode)
+                self.assertEqual(self.get.call_args.kwargs["params"]["type"], "balanced")
 
     def test_preview_omits_duplicate_routes(self):
         self.set_response({"features": [_ROUTE]})
@@ -203,6 +243,15 @@ class MapsNavigationTests(TestCase):
             self.client.post("/directions", {**_WAYPOINTS, "purpose": "unknown"}, format="json").status_code,
             400,
         )
+        for options in (
+            {"mode": "casual"},
+            {"mode": ["walk", "drive"]},
+            {"avoid": ["unknown"]},
+            {"mode": "walk", "avoid": ["tolls", "highways"]},
+        ):
+            with self.subTest(options=options):
+                response = self.client.post("/directions", {**_WAYPOINTS, **options}, format="json")
+                self.assertEqual(response.status_code, 400)
         self.get.assert_not_called()
         self.redis.eval.assert_not_called()
 
