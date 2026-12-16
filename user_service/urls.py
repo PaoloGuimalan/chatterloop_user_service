@@ -19,11 +19,13 @@ from django.conf import settings
 from django.contrib import admin
 from django.urls import path, include
 
+from maps.urls import navigation_urlpatterns
 from user_service.views import version
 
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("version/", version, name="version"),
+    path("maps/", include((navigation_urlpatterns, "maps"), namespace="public-maps")),
     path(
         "api/",
         include(

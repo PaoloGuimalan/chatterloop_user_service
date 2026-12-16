@@ -29,3 +29,27 @@ class Theme(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class Service(models.Model):
+    name = models.CharField(max_length=128, unique=True)
+    key = models.CharField(
+        max_length=128,
+        blank=True,
+        default="",
+        help_text="API key for this provider.",
+    )
+    is_default = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("is_default",),
+                condition=models.Q(is_default=True),
+                name="maps_service_single_default",
+            ),
+        ]
+
+    def __str__(self):
+        return self.name
