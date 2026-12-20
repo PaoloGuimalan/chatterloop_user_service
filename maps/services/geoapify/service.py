@@ -219,6 +219,9 @@ class GeoapifyService:
         }
 
     def _get_route(self, waypoints, mode, preference, avoid):
+        avoid = list(avoid)
+        if (mode in _ROAD_MODES or mode in ("motorcycle", "scooter")) and "ferries" not in avoid:
+            avoid.append("ferries:0.5")
         params = {
             "waypoints": waypoints,
             "mode": mode,

@@ -140,10 +140,10 @@ class MapsNavigationTests(TestCase):
         )
         self.assertEqual(self.get.call_args.kwargs["params"]["type"], "balanced")
         self.assertEqual(self.get.call_args.kwargs["params"]["mode"], "drive")
-        self.assertNotIn("avoid", self.get.call_args.kwargs["params"])
+        self.assertEqual(self.get.call_args.kwargs["params"]["avoid"], "ferries:0.5")
         self.get.assert_called_once()
         self.redis.eval.assert_called_once()
-        self.assertEqual(self.redis.eval.call_args.args[-1], 1)
+        self.assertEqual(self.redis.eval.call_args.args[-1], 2)
         self.redis.incrby.assert_called_once_with(self.redis.eval.call_args.args[2], 1)
 
     def test_preview_returns_distinct_options_with_measured_reasons(self):
