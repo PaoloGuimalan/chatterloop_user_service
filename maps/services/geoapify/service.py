@@ -178,7 +178,15 @@ class GeoapifyService:
 
     def get_directions(self, origin, destination, purpose="preview", mode=default_directions_mode, avoid=()):
         waypoints = "|".join(f"{point['latitude']},{point['longitude']}" for point in (origin, destination))
-        recommended = self._get_route(waypoints, mode, "balanced", avoid)
+        road_first = (mode in _ROAD_MODES or mode in ("motorcycle", "scooter")) and "ferries" not in avoid
+        route_avoid = (*avoid, "ferries:1") if road_first else avoid
+        try:
+            recommended = self._get_route(waypoints, mode, "balanced", route_avoid)
+        except MapsServiceError as exc:
+            if not road_first or exc.code != "no_route":
+                raise
+            route_avoid = avoid
+            recommended = self._get_route(waypoints, mode, "balanced", route_avoid)
         alternatives = []
         if purpose == "preview" and mode not in _TRANSIT_MODES:
             preferences = ("short",)
@@ -186,13 +194,15 @@ class GeoapifyService:
                 preferences += ("less_maneuvers",)
             for preference in preferences:
                 try:
-                    candidate = self._get_route(waypoints, mode, preference, avoid)
+                    candidate = self._get_route(waypoints, mode, preference, route_avoid)
                 except MapsServiceError as exc:
                     # A usable primary route can still be returned at the provider limit.
                     if exc.code == "no_route":
                         continue
                     break
                 if any(candidate["geometry"] == route["geometry"] for route in [recommended, *alternatives]):
+                    continue
+                if road_first and not recommended["uses_ferry"] and candidate["uses_ferry"]:
                     continue
 
                 if preference == "short":
@@ -219,9 +229,6 @@ class GeoapifyService:
         }
 
     def _get_route(self, waypoints, mode, preference, avoid):
-        avoid = list(avoid)
-        if (mode in _ROAD_MODES or mode in ("motorcycle", "scooter")) and "ferries" not in avoid:
-            avoid.append("ferries:0.5")
         params = {
             "waypoints": waypoints,
             "mode": mode,
@@ -253,7 +260,8 @@ class GeoapifyService:
                 _coordinate(lon, 180)
                 _coordinate(lat, 90)
             leg, = _list(properties["legs"])
-            steps = [_step(step, len(coordinates)) for step in _list(leg["steps"])]
+            raw_steps = _list(leg["steps"])
+            steps = [_step(step, len(coordinates)) for step in raw_steps]
             return {
                 "geometry": {"type": "LineString", "coordinates": coordinates},
                 "distance_meters": distance,
@@ -261,7 +269,10 @@ class GeoapifyService:
                 "steps": steps,
                 "turn_count": sum(step["maneuver"] in _TURN_MANEUVERS for step in steps),
                 "has_tolls": properties.get("toll") is True,
-                "uses_ferry": properties.get("ferry") is True,
+                "uses_ferry": properties.get("ferry") is True or any(
+                    raw.get("ferry") is True or step["maneuver"] in ("ferry_enter", "ferry_exit")
+                    for raw, step in zip(raw_steps, steps)
+                ),
                 "attribution": _ATTRIBUTION,
             }
         except (KeyError, IndexError, AttributeError, TypeError, ValueError, OverflowError):

@@ -140,11 +140,45 @@ class MapsNavigationTests(TestCase):
         )
         self.assertEqual(self.get.call_args.kwargs["params"]["type"], "balanced")
         self.assertEqual(self.get.call_args.kwargs["params"]["mode"], "drive")
-        self.assertEqual(self.get.call_args.kwargs["params"]["avoid"], "ferries:0.5")
+        self.assertEqual(self.get.call_args.kwargs["params"]["avoid"], "ferries:1")
         self.get.assert_called_once()
         self.redis.eval.assert_called_once()
         self.assertEqual(self.redis.eval.call_args.args[-1], 2)
         self.redis.incrby.assert_called_once_with(self.redis.eval.call_args.args[2], 1)
+
+    def test_driving_uses_ferry_only_after_no_road_route(self):
+        ferry = deepcopy(_ROUTE)
+        ferry["properties"]["legs"][0]["steps"][0]["instruction"]["type"] = "FerryEnter"
+        self.get.side_effect = [
+            Mock(status_code=400, **{"json.return_value": {"message": "No path could be found for input."}}),
+            _route_response(ferry),
+        ]
+
+        response = self.client.post(
+            "/directions", {**_WAYPOINTS, "purpose": "reroute", "avoid": ["tolls"]}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["uses_ferry"])
+        self.assertEqual(response.json()["alternatives"], [])
+        self.assertEqual(
+            [call.kwargs["params"].get("avoid") for call in self.get.call_args_list],
+            ["tolls|ferries:1", "tolls"],
+        )
+
+    def test_explicit_ferry_avoidance_never_falls_back(self):
+        self.set_response({"message": "No path could be found for input."}, status=400)
+        response = self.client.post(
+            "/directions", {**_WAYPOINTS, "purpose": "reroute", "avoid": ["ferries"]}, format="json",
+        )
+        self.assertEqual(response.json()["code"], "no_route")
+        self.get.assert_called_once()
+
+    def test_driving_does_not_fall_back_on_rate_limit(self):
+        self.set_response({}, status=429)
+        response = self.client.post("/directions", _WAYPOINTS, format="json")
+        self.assertEqual(response.status_code, 429)
+        self.get.assert_called_once()
 
     def test_preview_returns_distinct_options_with_measured_reasons(self):
         short = deepcopy(_ROUTE)
