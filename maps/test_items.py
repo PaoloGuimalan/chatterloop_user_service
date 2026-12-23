@@ -1,0 +1,311 @@
+from importlib import import_module
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.parse import urlencode
+from uuid import uuid4
+
+from django.apps import apps
+from django.core.exceptions import ValidationError
+from django.db import connection
+from django.test import TestCase
+from django.urls import resolve
+from rest_framework.test import APIRequestFactory, force_authenticate
+
+from community.models import Member, Realm
+from core.models import Variable
+from entity.models import Block, Connection, Entity, EntityPermission, PermissionCatalogEntry
+from entity.permissions import Permission
+from entity.roles import get_default_role
+from user.models import Account
+
+from .item_viewport import MAX_VIEWPORT_ITEMS
+from .models import Item
+
+
+_VIEW = {"west": 120.97, "east": 121.00, "south": 14.57, "north": 14.61, "zoom": 17}
+_PLACE = {"name": "Trail entrance", "latitude": 14.59, "longitude": 120.98}
+
+
+class ItemAPITests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        for operation in ("_redis_get", "_redis_set", "_redis_delete"):
+            cls.enterClassContext(patch(f"entity.services.permission_catalog_cache.{operation}", return_value=None))
+
+    @staticmethod
+    def person(handle):
+        return Account.objects.create(
+            entity=Entity.objects.create(type="user"), username=handle,
+            email=f"{handle}@example.com", first_name=handle, last_name="Test", is_verified=True,
+        )
+
+    @staticmethod
+    def realm(handle, created_by, *, kind="community", parent=None):
+        return Realm.objects.create(
+            entity=Entity.objects.create(type="realm"), type=kind, slug=handle,
+            name=handle.replace("-", " ").title(), profile="https://example.com/avatar.png",
+            created_by=created_by.entity, parent=parent,
+        )
+
+    @staticmethod
+    def join(account, realm, role="member"):
+        return Member.objects.create(
+            entity=account.entity, realm=realm, role=get_default_role(role, realm=realm),
+            added_by=realm.created_by,
+        )
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = cls.person("mapowner")
+        cls.admin = cls.person("mapadmin")
+        cls.member = cls.person("mapmember")
+        cls.outsider = cls.person("mapoutsider")
+        cls.friend = cls.person("mapfriend")
+        cls.community = cls.realm("manila-riders", cls.owner)
+        cls.join(cls.owner, cls.community, "owner")
+        cls.join(cls.admin, cls.community, "admin")
+        cls.membership = cls.join(cls.member, cls.community)
+        cls.page = cls.realm("map-page", cls.owner, kind="page")
+        cls.join(cls.admin, cls.page, "admin")
+        cls.permission = PermissionCatalogEntry.objects.get(code=Permission.REALM_MAP_ITEM_CREATE)
+
+    def call_api(self, method, path, *, actor=None, data=None, query=None, acting_entity=None):
+        url = path + ("?" + urlencode(query) if query else "")
+        factory = APIRequestFactory()
+        if method in ("post", "patch"):
+            request = getattr(factory, method)(url, data or {}, format="json")
+        else:
+            request = getattr(factory, method)(url)
+        if actor is not None:
+            force_authenticate(request, user=actor)
+            request.entity = acting_entity or actor.entity
+        match = resolve(path)
+        response = match.func(request, **match.kwargs)
+        response.render()
+        return response
+
+    def add_item(self, owner, *, audience="private", **values):
+        return Item.objects.create(entity=owner, audience=audience, **{**_PLACE, **values})
+
+    def viewport(self, actor, **query):
+        return self.call_api("get", "/items/viewport/", actor=actor, query={**_VIEW, **query})
+
+    def test_personal_crud_and_server_managed_fields(self):
+        self.assertEqual(self.call_api("get", "/items/").status_code, 403)
+        response = self.call_api("post", "/items/", actor=self.owner, data={
+            **_PLACE, "kind": "place", "name": "  Favorite trail entrance  ",
+            "address": "Manila", "description": "Gate near the main road", "icon_key": "trail",
+        })
+        self.assertEqual(response.status_code, 201, response.data)
+        item = response.data
+        self.assertEqual(item["name"], "Favorite trail entrance")
+        self.assertEqual(item["audience"], "private")
+        self.assertEqual(item["source"]["entity_id"], str(self.owner.entity_id))
+        self.assertEqual(item["source"]["map_path"], "/mapowner/map")
+        self.assertEqual(item["icon"]["glyph"], "hiking")
+        self.assertTrue(item["can_edit"])
+        url = f"/items/{item['id']}/"
+        self.assertEqual(self.call_api("get", url, actor=self.friend).status_code, 404)
+        self.assertEqual(self.call_api("post", "/items/", actor=self.owner, data={
+            **_PLACE, "entity_id": str(self.friend.entity_id),
+        }).status_code, 403)
+        for change in ({"ranking_score": 999}, {"entity_id": str(self.friend.entity_id)}, {"kind": "route"}):
+            self.assertEqual(self.call_api("patch", url, actor=self.owner, data=change).status_code, 400)
+        self.assertEqual(self.call_api("patch", url, actor=self.owner, data={
+            "name": "Updated entrance", "audience": "connections",
+        }).data["name"], "Updated entrance")
+        self.assertEqual(self.call_api("delete", url, actor=self.owner).status_code, 204)
+        self.assertFalse(Item.objects.exists())
+
+    def test_connections_scope_and_revocation_for_list_viewport_and_detail(self):
+        item = self.add_item(self.owner.entity, audience="connections")
+        self.add_item(self.owner.entity, name="Private stop")
+        edge = Connection.objects.create(
+            action_by=self.friend.entity, involved_entity=self.owner.entity, status=False, type="single",
+        )
+        url = f"/items/{item.id}/"
+        self.assertEqual(self.call_api("get", url, actor=self.friend).status_code, 404)
+        edge.status = True
+        edge.save(update_fields=["status"])
+        self.assertEqual(self.call_api("get", url, actor=self.friend).status_code, 200)
+        self.assertEqual(self.call_api("delete", url, actor=self.friend).status_code, 403)
+        shared = self.call_api("get", "/items/", actor=self.friend, query={"scope": "shared"}).data
+        self.assertEqual([str(row["id"]) for row in shared["results"]], [str(item.pk)])
+        self.assertEqual(self.viewport(self.friend).data["items"], [])
+        self.assertEqual(len(self.viewport(self.friend, handle="mapowner").data["items"]), 1)
+
+        block = Block.objects.create(blocker=self.owner.entity, blocked=self.friend.entity)
+        self.assertEqual(self.call_api("get", url, actor=self.friend).status_code, 404)
+        self.assertEqual(self.viewport(self.friend, handle="mapowner").status_code, 404)
+        self.assertEqual(self.call_api("get", "/items/", actor=self.friend, query={"scope": "shared"}).data["count"], 0)
+        block.delete()
+        Item.objects.filter(pk=item.pk).update(audience=Item.Audience.PRIVATE)
+        self.assertEqual(self.call_api("get", url, actor=self.friend).status_code, 404)
+        self.assertEqual(self.viewport(self.friend, handle="mapowner").data["items"], [])
+        Item.objects.filter(pk=item.pk).update(audience=Item.Audience.CONNECTIONS)
+        edge.delete()
+        self.assertEqual(self.call_api("get", url, actor=self.friend).status_code, 404)
+
+    def test_create_retry_uses_one_item_and_cannot_reassign_the_id(self):
+        item_id = str(uuid4())
+        payload = {**_PLACE, "id": item_id}
+        first = self.call_api("post", "/items/", actor=self.owner, data=payload)
+        retry = self.call_api("post", "/items/", actor=self.owner, data=payload)
+        self.assertEqual((first.status_code, retry.status_code), (201, 200))
+        self.assertEqual(first.data["id"], retry.data["id"])
+        self.assertEqual(self.call_api("post", "/items/", actor=self.owner,
+                                       data={**payload, "name": "Different"}).status_code, 409)
+        self.assertEqual(self.call_api("post", "/items/", actor=self.friend, data=payload).status_code, 409)
+        self.assertEqual(Item.objects.count(), 1)
+
+    def test_seeded_permission_and_realm_creation_from_personal_identity(self):
+        self.assertEqual(list(self.permission.realm_types.values_list("code", flat=True)), ["community"])
+        self.assertTrue(get_default_role("admin", realm=self.community).permissions.filter(pk=self.permission.pk).exists())
+        self.assertFalse(get_default_role("admin", realm=self.page).permissions.filter(pk=self.permission.pk).exists())
+        data = {**_PLACE, "entity_id": str(self.community.entity_id), "audience": "members"}
+        for actor in (self.owner, self.admin):
+            with self.subTest(actor=actor.username):
+                saved = self.call_api("post", "/items/", actor=actor, data=data)
+                self.assertEqual(saved.status_code, 201, saved.data)
+                self.assertEqual(saved.data["source"]["entity_id"], str(self.community.entity_id))
+                self.assertTrue(saved.data["can_edit"])
+        self.assertEqual(self.call_api("post", "/items/", actor=self.member, data=data).status_code, 403)
+        self.assertEqual(self.call_api("post", "/items/", actor=self.outsider, data=data).status_code, 404)
+        self.membership.role.permissions.add(self.permission)
+        created = self.call_api("post", "/items/", actor=self.member, data=data)
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertFalse(created.data["can_edit"])
+        self.assertEqual(self.call_api("patch", f"/items/{created.data['id']}/", actor=self.member,
+                                       data={"name": "Edited"}).status_code, 403)
+        self.assertEqual(self.call_api("post", "/items/", actor=self.member,
+                                       data={**data, "audience": "private"}).status_code, 400)
+        EntityPermission.objects.create(entity=self.member.entity, realm=self.community,
+                                        permission=self.permission, effect="deny")
+        self.assertEqual(self.call_api("post", "/items/", actor=self.member, data=data).status_code, 403)
+        self.assertEqual(self.call_api("patch", f"/items/{created.data['id']}/", actor=self.admin,
+                                       data={"audience": "private"}).status_code, 200)
+        self.assertEqual(self.call_api("get", f"/items/{created.data['id']}/", actor=self.member).status_code, 404)
+
+    def test_existing_admins_are_seeded_idempotently_without_changing_custom_roles(self):
+        admin_role = get_default_role("admin", realm=self.community)
+        admin_role.permissions.remove(self.permission)
+        other_role = self.community.owned_roles.create(name="Admin")
+        seed = import_module("entity.migrations.0032_community_map_item_permission").seed_permission
+        for _ in range(2):
+            with self.captureOnCommitCallbacks(execute=True):
+                seed(apps, SimpleNamespace(connection=connection))
+        self.assertEqual(admin_role.permissions.filter(pk=self.permission.pk).count(), 1)
+        self.assertFalse(other_role.permissions.filter(pk=self.permission.pk).exists())
+        self.assertFalse(get_default_role("member", realm=self.community).permissions.filter(pk=self.permission.pk).exists())
+
+    def test_sources_return_joined_realms_and_actor_specific_create_access(self):
+        data = self.call_api("get", "/items/sources/", actor=self.admin).data
+        self.assertTrue(data["personal"]["can_create"])
+        self.assertEqual(data["personal"]["handle"], "mapadmin")
+        self.assertEqual(data["min_zoom"], 15)
+        self.assertEqual({row["handle"]: row["can_create"] for row in data["results"]}, {
+            "manila-riders": True, "map-page": False,
+        })
+        def save_to(account):
+            return self.call_api("get", "/items/sources/", actor=account, query={"can_create": "true"}).data["results"]
+
+        self.assertEqual([row["handle"] for row in save_to(self.owner)], ["manila-riders"])
+        self.assertEqual([row["handle"] for row in save_to(self.admin)], ["manila-riders"])
+        self.assertEqual(save_to(self.member), [])
+        self.membership.role.permissions.add(self.permission)
+        self.assertEqual([row["handle"] for row in save_to(self.member)], ["manila-riders"])
+        self.membership.delete()
+        self.assertEqual(save_to(self.member), [])
+
+    def test_mixed_viewport_and_scoped_groups_use_current_memberships(self):
+        personal = self.add_item(self.member.entity, name="My café")
+        realm_pin = self.add_item(self.community.entity, audience="members", name="Club parking")
+        self.add_item(self.community.entity, audience="private", name="Draft")
+        self.add_item(self.community.entity, audience="members", latitude=16)
+        elsewhere = self.realm("another-community", self.outsider)
+        self.add_item(elsewhere.entity, audience="members")
+        parent = self.realm("parent-server", self.owner, kind="server")
+        child = self.realm("joined-channel", self.owner, kind="group", parent=parent)
+        self.join(self.member, child)
+        child_pin = self.add_item(child.entity, audience="members", name="Channel stop")
+        data = self.viewport(self.member).data
+        self.assertEqual({str(row["id"]) for row in data["items"]}, {str(personal.pk), str(realm_pin.pk), str(child_pin.pk)})
+        club = self.viewport(self.member, handle="manila-riders").data
+        self.assertEqual(club["source"]["map_path"], "/manila-riders/map")
+        self.assertEqual(club["items"][0]["source"]["avatar_url"], "https://example.com/avatar.png")
+        self.assertEqual([row["name"] for row in club["items"]], ["Club parking"])
+        self.assertEqual(self.viewport(self.outsider, handle="manila-riders").status_code, 404)
+        managed = self.viewport(self.admin, handle="manila-riders").data
+        self.assertEqual({row["name"] for row in managed["items"]}, {"Club parking", "Draft"})
+        group = self.call_api("get", "/items/", actor=self.member, query={
+            "entity_id": self.community.entity_id, "q": "club", "page_size": 1,
+        }).data
+        self.assertEqual(group["count"], 1)
+        self.assertEqual(group["results"][0]["name"], "Club parking")
+        self.assertEqual(self.call_api("get", "/items/", actor=self.member).data["count"], 1)
+        Realm.objects.filter(pk=parent.pk).update(is_active=False)
+        self.assertEqual(self.viewport(self.member, handle="joined-channel").status_code, 404)
+        self.membership.delete()
+        self.assertEqual(self.call_api("get", f"/items/{realm_pin.pk}/", actor=self.member).status_code, 404)
+        self.assertEqual(len(self.viewport(self.member).data["items"]), 1)
+
+    def test_overview_limits_and_optional_viewport_footprint(self):
+        self.add_item(self.owner.entity, name="Inside", latitude=14.583, longitude=120.974)
+        self.add_item(self.owner.entity, name="Outside outline", latitude=14.606, longitude=120.998)
+        bounds = {"west": -180, "east": 180, "south": -80, "north": 80}
+        self.assertEqual(self.viewport(self.owner, zoom=14.99, **bounds).data["items"], [])
+        self.assertEqual(self.viewport(self.owner, zoom=18, **bounds).status_code, 400)
+        self.assertEqual(self.viewport(self.owner, north="nan").status_code, 400)
+        self.assertEqual(self.viewport(self.owner, footprint="[[0]]").status_code, 400)
+        footprint = "[[120.97,14.57],[121,14.57],[120.97,14.61]]"
+        response = self.viewport(self.owner, footprint=footprint)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([row["name"] for row in response.data["items"]], ["Inside"])
+        self.assertEqual(len(self.viewport(self.owner).data["items"]), 2)
+
+    def test_antimeridian_filter_and_viewport_limit_ignore_ranking_score(self):
+        self.add_item(self.owner.entity, name="West", latitude=1, longitude=179.98)
+        self.add_item(self.owner.entity, name="East", latitude=1, longitude=-179.98)
+        self.add_item(self.owner.entity, name="Far away", latitude=1, longitude=20)
+        response = self.viewport(
+            self.owner, west=179.95, east=-179.95, south=.95, north=1.05,
+            footprint="[[179.95,0.95],[-179.95,0.95],[-179.95,1.05],[179.95,1.05]]",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual({row["name"] for row in response.data["items"]}, {"West", "East"})
+        Item.objects.bulk_create([
+            Item(id=uuid4(), entity=self.owner.entity, ranking_score=i, **_PLACE)
+            for i in range(MAX_VIEWPORT_ITEMS + 2)
+        ])
+        rows = self.viewport(self.owner).data
+        self.assertTrue(rows["truncated"])
+        self.assertEqual(len(rows["items"]), MAX_VIEWPORT_ITEMS)
+        ids = [str(row["id"]) for row in rows["items"]]
+        self.assertEqual(ids, sorted(ids))
+        self.assertNotIn("ranking_score", rows["items"][0])
+
+    def test_catalog_validates_config_and_preserves_retired_artwork(self):
+        existing = self.add_item(self.owner.entity, icon_key="trail")
+        config = Variable.objects.get(pk="map_pin_icons")
+        icons = config.value["icons"]
+        next(icon for icon in icons if icon["key"] == "trail")["is_active"] = False
+        icons.append({
+            "key": "landmark", "label": "Landmark", "image_url": "https://example.com/pin.png",
+            "sort_order": 90, "is_active": True,
+        })
+        config.full_clean()
+        config.save(update_fields=["value"])
+        catalog = self.call_api("get", "/pin-icons/", actor=self.owner).data["icons"]
+        self.assertIn("landmark", {icon["key"] for icon in catalog})
+        self.assertNotIn("trail", {icon["key"] for icon in catalog})
+        stored_icon = self.call_api("get", f"/items/{existing.pk}/", actor=self.owner).data["icon"]
+        self.assertEqual(stored_icon["glyph"], "hiking")
+        self.assertFalse(stored_icon["is_active"])
+        self.assertEqual(self.call_api("patch", f"/items/{existing.pk}/", actor=self.owner,
+                                       data={"name": "New label", "icon_key": "trail"}).status_code, 200)
+        self.assertEqual(self.call_api("post", "/items/", actor=self.owner,
+                                       data={**_PLACE, "icon_key": "trail"}).status_code, 400)
+        config.value = {"icons": [{"key": "pin", "label": "Pin", "image_url": "javascript:alert(1)"}]}
+        with self.assertRaises(ValidationError):
+            config.full_clean()

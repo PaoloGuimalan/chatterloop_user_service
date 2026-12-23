@@ -1,3 +1,5 @@
+import uuid
+
 from django.core.exceptions import ValidationError
 from django.db import models
 
@@ -48,6 +50,49 @@ class Service(models.Model):
                 fields=("is_default",),
                 condition=models.Q(is_default=True),
                 name="maps_service_single_default",
+            ),
+        ]
+
+    def __str__(self):
+        return self.name
+
+
+class Item(models.Model):
+    class Kind(models.TextChoices):
+        PLACE = "place", "Place"
+
+    class Audience(models.TextChoices):
+        PRIVATE = "private", "Only me"
+        CONNECTIONS = "connections", "Connections"
+        MEMBERS = "members", "Members"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    entity = models.ForeignKey("entity.Entity", on_delete=models.CASCADE, related_name="map_items")
+    kind = models.CharField(max_length=16, choices=Kind.choices, default=Kind.PLACE)
+    name = models.CharField(max_length=120)
+    description = models.CharField(max_length=1000, blank=True, default="")
+    address = models.CharField(max_length=500, blank=True, default="")
+    latitude = models.FloatField()
+    longitude = models.FloatField()
+    icon_key = models.SlugField(max_length=64, default="pin")
+    audience = models.CharField(max_length=16, choices=Audience.choices, default=Audience.PRIVATE)
+    ranking_score = models.FloatField(default=0.0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "map_item"
+        indexes = [
+            models.Index(fields=("entity", "-created_at", "id"), name="map_item_owner_created_idx"),
+            models.Index(fields=("latitude", "longitude"), name="map_item_coordinates_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(latitude__range=(-90, 90)), name="map_item_valid_latitude"),
+            models.CheckConstraint(condition=models.Q(longitude__range=(-180, 180)), name="map_item_valid_longitude"),
+            models.CheckConstraint(condition=models.Q(kind__in=("place",)), name="map_item_known_kind"),
+            models.CheckConstraint(
+                condition=models.Q(audience__in=("private", "connections", "members")),
+                name="map_item_known_audience",
             ),
         ]
 

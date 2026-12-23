@@ -1,0 +1,110 @@
+from collections.abc import Mapping
+from urllib.parse import quote
+
+from rest_framework import serializers
+
+from entity.utils import get_entity_name, get_entity_profile_path, get_entity_profile_picture
+
+from .models import Item
+from .pin_icons import DEFAULT_ICON
+from .serializers import CoordinateSerializer
+
+
+def item_source(entity, *, realm=None):
+    if realm is None:
+        handle = get_entity_profile_path(entity)
+        name = get_entity_name(entity)
+        avatar = get_entity_profile_picture(entity)
+        realm_type = entity.realms.type if entity.type == "realm" else None
+    else:
+        handle = realm.slug or realm.realm_id
+        name = realm.name
+        avatar = realm.profile if realm.profile not in ("N/A", "none") else None
+        realm_type = realm.type
+    return {
+        "entity_id": str(entity.pk),
+        "type": entity.type,
+        "realm_type": realm_type,
+        "handle": handle,
+        "name": name.strip() or handle,
+        "avatar_url": avatar or None,
+        "map_path": f"/{quote(handle, safe='')}/map" if handle else None,
+    }
+
+
+class ItemReadSerializer(serializers.ModelSerializer):
+    source = serializers.SerializerMethodField()
+    icon = serializers.SerializerMethodField()
+    can_edit = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Item
+        fields = (
+            "id", "kind", "name", "description", "address", "latitude", "longitude",
+            "icon_key", "icon", "audience", "source", "can_edit", "created_at", "updated_at",
+        )
+
+    def get_source(self, item):
+        return item_source(item.entity)
+
+    def get_icon(self, item):
+        return self.context["icons"].get(item.icon_key, self.context["icons"].get("pin", DEFAULT_ICON))
+
+    def get_can_edit(self, item):
+        if item.entity.type == "user":
+            return str(item.entity_id) == str(self.context["actor"].pk)
+        return item.entity.realms.type == "community" and item.realm_manager
+
+
+class ItemWriteSerializer(CoordinateSerializer):
+    name = serializers.CharField(max_length=120)
+    description = serializers.CharField(max_length=1000, allow_blank=True, required=False)
+    address = serializers.CharField(max_length=500, allow_blank=True, required=False)
+    icon_key = serializers.SlugField(max_length=64, required=False)
+    audience = serializers.ChoiceField(choices=Item.Audience.values, required=False)
+
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            extra = set(data) - self.fields.keys()
+            if extra:
+                raise serializers.ValidationError({key: "This field cannot be set." for key in sorted(extra)})
+        return super().to_internal_value(data)
+
+    def validate_icon_key(self, key):
+        if self.instance is not None and key == self.instance.icon_key:
+            return key
+        if not self.context["icons"].get(key, {}).get("is_active"):
+            raise serializers.ValidationError("Choose an active map icon.")
+        return key
+
+
+class ItemCreateSerializer(ItemWriteSerializer):
+    id = serializers.UUIDField(required=False)
+    entity_id = serializers.UUIDField(required=False)
+    kind = serializers.ChoiceField(choices=Item.Kind.values, default=Item.Kind.PLACE)
+
+
+class ItemScopeSerializer(serializers.Serializer):
+    handle = serializers.CharField(max_length=150, required=False)
+    entity_id = serializers.UUIDField(required=False)
+
+    def validate(self, attrs):
+        if "handle" in attrs and "entity_id" in attrs:
+            raise serializers.ValidationError("Choose either a handle or an entity_id.")
+        return attrs
+
+
+class ItemListSerializer(ItemScopeSerializer):
+    scope = serializers.ChoiceField(choices=("mine", "shared"), required=False)
+    q = serializers.CharField(max_length=120, allow_blank=True, required=False)
+
+    def validate(self, attrs):
+        super().validate(attrs)
+        if "scope" in attrs and ("handle" in attrs or "entity_id" in attrs):
+            raise serializers.ValidationError("Choose either a scope or a map owner.")
+        return attrs
+
+
+class ItemSourcesSerializer(serializers.Serializer):
+    q = serializers.CharField(max_length=120, allow_blank=True, default="")
+    can_create = serializers.BooleanField(required=False)

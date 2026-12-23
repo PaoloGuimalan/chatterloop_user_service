@@ -60,6 +60,7 @@ class Variable(models.Model):
       reserved_profile_paths  {paths: [name, ...]} - profile link names
                               reserved across web and native clients
       features        {feature: {enable: bool}} - runtime feature rollout
+      map_pin_icons   {icons: [...]} - Map Item artwork and picker availability
     """
 
     key = models.CharField(max_length=100, primary_key=True)
@@ -72,6 +73,14 @@ class Variable(models.Model):
 
     def clean(self):
         super().clean()
+        if self.key == "map_pin_icons":
+            from django.core.exceptions import ValidationError
+            from maps.pin_icons import parse_pin_icons
+
+            try:
+                parse_pin_icons(self.value)
+            except ValueError as error:
+                raise ValidationError({"value": str(error)}) from error
         if self.key == "reserved_profile_paths":
             from django.core.exceptions import ValidationError
             from core.profile_paths import parse_reserved_profile_paths
