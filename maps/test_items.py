@@ -199,16 +199,16 @@ class ItemAPITests(TestCase):
         self.assertFalse(other_role.permissions.filter(pk=self.permission.pk).exists())
         self.assertFalse(get_default_role("member", realm=self.community).permissions.filter(pk=self.permission.pk).exists())
 
-    def test_sources_return_joined_realms_and_actor_specific_create_access(self):
+    def test_sources_return_joined_communities_and_actor_specific_create_access(self):
         data = self.call_api("get", "/items/sources/", actor=self.admin).data
         self.assertTrue(data["personal"]["can_create"])
         self.assertEqual(data["personal"]["handle"], "mapadmin")
         self.assertEqual(data["min_zoom"], 15)
         self.assertEqual({row["handle"]: row["can_create"] for row in data["results"]}, {
-            "manila-riders": True, "map-page": False,
+            "manila-riders": True,
         })
         self.assertEqual({row["handle"]: row["can_save_private"] for row in data["results"]}, {
-            "manila-riders": True, "map-page": False,
+            "manila-riders": True,
         })
         self.assertFalse(data["personal"]["is_verified"])
         Account.objects.filter(pk=self.admin.pk).update(is_badged=True)
@@ -217,7 +217,7 @@ class ItemAPITests(TestCase):
         labels = self.call_api("get", "/items/sources/", actor=self.admin).data
         self.assertTrue(labels["personal"]["is_verified"])
         self.assertEqual({row["handle"]: row["is_verified"] for row in labels["results"]}, {
-            "manila-riders": True, "map-page": False,
+            "manila-riders": True,
         })
         def save_to(account):
             return self.call_api("get", "/items/sources/", actor=account, query={"can_create": "true"}).data["results"]
@@ -231,7 +231,7 @@ class ItemAPITests(TestCase):
         self.membership.delete()
         self.assertEqual(save_to(self.member), [])
 
-    def test_mixed_viewport_and_scoped_groups_use_current_memberships(self):
+    def test_mixed_viewport_and_scoped_communities_use_current_memberships(self):
         personal = self.add_item(self.member.entity, name="My café")
         realm_pin = self.add_item(self.community.entity, audience="members", name="Club parking")
         self.add_item(self.community.entity, audience="private", name="Draft")
@@ -243,7 +243,12 @@ class ItemAPITests(TestCase):
         self.join(self.member, child)
         child_pin = self.add_item(child.entity, audience="members", name="Channel stop")
         data = self.viewport(self.member).data
-        self.assertEqual({str(row["id"]) for row in data["items"]}, {str(personal.pk), str(realm_pin.pk), str(child_pin.pk)})
+        self.assertEqual({str(row["id"]) for row in data["items"]}, {str(personal.pk), str(realm_pin.pk)})
+        self.assertEqual(self.viewport(self.member, handle="joined-channel").status_code, 404)
+        self.assertEqual(self.call_api("get", f"/items/{child_pin.pk}/", actor=self.member).status_code, 404)
+        self.assertEqual(self.call_api("get", "/items/", actor=self.admin, query={
+            "entity_id": self.page.entity_id,
+        }).status_code, 404)
         club = self.viewport(self.member, handle="manila-riders").data
         self.assertEqual(club["source"]["map_path"], "/manila-riders/map")
         self.assertEqual(club["items"][0]["source"]["avatar_url"], "https://example.com/avatar.png")
@@ -257,8 +262,6 @@ class ItemAPITests(TestCase):
         self.assertEqual(group["count"], 1)
         self.assertEqual(group["results"][0]["name"], "Club parking")
         self.assertEqual(self.call_api("get", "/items/", actor=self.member).data["count"], 1)
-        Realm.objects.filter(pk=parent.pk).update(is_active=False)
-        self.assertEqual(self.viewport(self.member, handle="joined-channel").status_code, 404)
         self.membership.delete()
         self.assertEqual(self.call_api("get", f"/items/{realm_pin.pk}/", actor=self.member).status_code, 404)
         self.assertEqual(len(self.viewport(self.member).data["items"]), 1)

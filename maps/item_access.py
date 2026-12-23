@@ -17,6 +17,7 @@ from .models import Item
 
 
 _MANAGERS = ("owner", "admin")
+_MAP_REALM_TYPES = ("community",)
 _SOURCE_RELATIONS = ("users", "realms")
 _CREATE = Permission.REALM_MAP_ITEM_CREATE
 
@@ -25,7 +26,9 @@ class ItemAccess:
     def __init__(self, actor):
         self.actor = actor
         self.blocked = get_blocked_account_ids(actor)
-        self.realms = active_realms(Realm.objects.exclude(entity_id__in=self.blocked))
+        self.realms = active_realms(
+            Realm.objects.filter(type__in=_MAP_REALM_TYPES).exclude(entity_id__in=self.blocked)
+        )
 
     def memberships(self):
         return Member.objects.filter(
@@ -65,7 +68,9 @@ class ItemAccess:
 
     def source(self, *, entity_id=None, handle=None):
         """Resolve a profile route and authorize opening its map, even if empty."""
-        entities = Entity.objects.select_related(*_SOURCE_RELATIONS)
+        entities = Entity.objects.select_related(*_SOURCE_RELATIONS).filter(
+            Q(type="user") | Q(type="realm", realms__in=self.realms),
+        )
         if handle is not None:
             owner = entities.filter(type="user", users__username=handle).first()
             if owner is None:
@@ -79,14 +84,9 @@ class ItemAccess:
             if account is None or not account.is_active or (owner.pk != str(self.actor.pk) and not account.is_verified):
                 raise Http404
             return owner
-        realm = getattr(owner, "realms", None)
-        if (
-            realm is None or not self.realms.filter(pk=realm.pk).exists()
-            or not (
-                owner.pk == str(self.actor.pk) and realm.type != "community"
-                or self.memberships().filter(realm_id=realm.pk).exists()
-            )
-        ):
+        realm = owner.realms
+        own_realm = owner.pk == str(self.actor.pk) and realm.type != "community"
+        if not own_realm and not self.memberships().filter(realm_id=realm.pk).exists():
             raise Http404
         return owner
 

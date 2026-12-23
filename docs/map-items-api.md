@@ -10,7 +10,7 @@ markers, events, and public discovery have separate future integrations.
 | Method | Path | Use |
 | --- | --- | --- |
 | GET | `pin-icons/` | List active icon choices in display order. |
-| GET | `items/sources/` | Get the active profile and a paginated list of joined realm maps. |
+| GET | `items/sources/` | Get the active profile and a paginated list of joined community maps. |
 | GET | `items/viewport/` | Draw items in the current view, across eligible maps or for a single owner. |
 | GET | `items/` | Browse a paginated list of places for the selected group. |
 | POST | `items/` | Save a place. |
@@ -25,14 +25,16 @@ contains `can_edit`, its coordinates, and its resolved `icon` artwork.
 
 ## Sources and viewport
 
-- `GET items/sources/` returns `personal` and paginated realm `results`.
+- `GET items/sources/` returns `personal` and paginated community `results`.
   Each source has `can_create`. Use `?can_create=true` to get just the eligible
-  realm options for **Save to**. Optional `q` searches realm names and slugs.
-  Realm rows also expose `can_save_private` for the audience picker.
+  community options for **Save to**. Optional `q` searches community names and slugs.
+  Community rows also expose `can_save_private` for the audience picker.
 - Map Feed calls `items/viewport/` with `west`, `south`, `east`, `north`, and
-  `zoom`. For a profile's map, also pass its `handle` (username or realm
+  `zoom`. For a profile's map, also pass its `handle` (username or community
   slug) or its `entity_id`. The default feed combines your places and visible
-  items from joined realms. Shared personal bookmarks are in their own list.
+  items from joined communities. Shared personal bookmarks are in their own list.
+  Django uses the `_MAP_REALM_TYPES` allowlist for realm-backed sources and items,
+  with only `community` enabled.
 - For tilted or rotated views, pass the actual visible ground polygon in the
   `footprint` query parameter as URL-encoded JSON, with 3–8
   `[longitude, latitude]` vertices in perimeter order. Its bounding rectangle
@@ -43,7 +45,7 @@ contains `can_edit`, its coordinates, and its resolved `icon` artwork.
   items with `truncated` indicating an additional matching item. The response
   also contains the scoped `source`, or `null` for the mixed feed.
 - `GET items/` uses `scope=mine` by default and `scope=shared` for bookmarks
-  shared with the viewer. Pass a realm `entity_id` or profile `handle`
+  shared with the viewer. Pass a community `entity_id` or profile `handle`
   instead of `scope` to browse that owner's map. Results support `q` search
   on name, description, or address and usual `page`/`page_size` pagination.
 
