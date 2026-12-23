@@ -207,6 +207,18 @@ class ItemAPITests(TestCase):
         self.assertEqual({row["handle"]: row["can_create"] for row in data["results"]}, {
             "manila-riders": True, "map-page": False,
         })
+        self.assertEqual({row["handle"]: row["can_save_private"] for row in data["results"]}, {
+            "manila-riders": True, "map-page": False,
+        })
+        self.assertFalse(data["personal"]["is_verified"])
+        Account.objects.filter(pk=self.admin.pk).update(is_badged=True)
+        Realm.objects.filter(pk=self.community.pk).update(is_verified=True)
+        self.admin.refresh_from_db()
+        labels = self.call_api("get", "/items/sources/", actor=self.admin).data
+        self.assertTrue(labels["personal"]["is_verified"])
+        self.assertEqual({row["handle"]: row["is_verified"] for row in labels["results"]}, {
+            "manila-riders": True, "map-page": False,
+        })
         def save_to(account):
             return self.call_api("get", "/items/sources/", actor=account, query={"can_create": "true"}).data["results"]
 
@@ -215,6 +227,7 @@ class ItemAPITests(TestCase):
         self.assertEqual(save_to(self.member), [])
         self.membership.role.permissions.add(self.permission)
         self.assertEqual([row["handle"] for row in save_to(self.member)], ["manila-riders"])
+        self.assertFalse(save_to(self.member)[0]["can_save_private"])
         self.membership.delete()
         self.assertEqual(save_to(self.member), [])
 

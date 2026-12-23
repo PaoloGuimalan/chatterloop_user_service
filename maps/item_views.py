@@ -68,7 +68,13 @@ class ItemSourcesView(ItemAPIView):
         paginator = ItemPagination()
         page = paginator.paginate_queryset(members, request, view=self)
         response = paginator.get_paginated_response([
-            {**item_source(member.realm.entity, realm=member.realm), "can_create": member.can_create}
+            {
+                **item_source(member.realm.entity, realm=member.realm),
+                "can_create": member.can_create,
+                "can_save_private": member.realm.type == "community" and bool(
+                    member.role and member.role.is_default and member.role.code in ("owner", "admin")
+                ),
+            }
             for member in page
         ])
         response.data["personal"] = {**item_source(access.actor), "can_create": access.actor.type == "user"}

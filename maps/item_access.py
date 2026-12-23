@@ -100,7 +100,7 @@ class ItemAccess:
         ).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now()))
         role_grants = RolePermission.objects.filter(role_id=OuterRef("role_id"), permission__code=_CREATE)
         return (
-            self.memberships().select_related("realm__entity")
+            self.memberships().select_related("realm__entity", "role")
             .alias(
                 create_active=Exists(permission),
                 create_denied=Exists(overrides.filter(effect="deny")),

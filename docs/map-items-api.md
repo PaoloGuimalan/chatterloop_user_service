@@ -17,7 +17,9 @@ markers, events, and public discovery have separate future integrations.
 | GET, PATCH, DELETE | `items/<uuid>/` | Read, edit, or delete a saved place. |
 
 Every item includes its `source` with `entity_id`, `type`, `realm_type`,
-`handle`, `name`, `avatar_url`, and `map_path`. Use the source avatar as the
+`handle`, `name`, `avatar_url`, `is_verified`, and `map_path`. The
+`is_verified` field represents the public display badge (the account's
+`is_badged` for a person). Use the source avatar as the
 small badge on realm pins, including on scoped realm maps. The item also
 contains `can_edit`, its coordinates, and its resolved `icon` artwork.
 
@@ -26,6 +28,7 @@ contains `can_edit`, its coordinates, and its resolved `icon` artwork.
 - `GET items/sources/` returns `personal` and paginated realm `results`.
   Each source has `can_create`. Use `?can_create=true` to get just the eligible
   realm options for **Save to**. Optional `q` searches realm names and slugs.
+  Realm rows also expose `can_save_private` for the audience picker.
 - Map Feed calls `items/viewport/` with `west`, `south`, `east`, `north`, and
   `zoom`. For a profile's map, also pass its `handle` (username or realm
   slug) or its `entity_id`. The default feed combines your places and visible

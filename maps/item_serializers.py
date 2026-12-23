@@ -11,16 +11,23 @@ from .serializers import CoordinateSerializer
 
 
 def item_source(entity, *, realm=None):
+    if realm is None and entity.type == "realm":
+        realm = entity.realms
     if realm is None:
         handle = get_entity_profile_path(entity)
         name = get_entity_name(entity)
         avatar = get_entity_profile_picture(entity)
-        realm_type = entity.realms.type if entity.type == "realm" else None
+        realm_type = None
+        if entity.type == "user":
+            verified = entity.users.is_badged
+        else:
+            verified = getattr(getattr(entity, "bots", None), "is_verified", False)
     else:
         handle = realm.slug or realm.realm_id
         name = realm.name
         avatar = realm.profile if realm.profile not in ("N/A", "none") else None
         realm_type = realm.type
+        verified = realm.is_verified
     return {
         "entity_id": str(entity.pk),
         "type": entity.type,
@@ -28,6 +35,7 @@ def item_source(entity, *, realm=None):
         "handle": handle,
         "name": name.strip() or handle,
         "avatar_url": avatar or None,
+        "is_verified": verified,
         "map_path": f"/{quote(handle, safe='')}/map" if handle else None,
     }
 
