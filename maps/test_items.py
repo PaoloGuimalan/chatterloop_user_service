@@ -315,11 +315,11 @@ class ItemAPITests(TestCase):
                                        data={"priority": "highest"}).status_code, 400)
         self.assertEqual(self.call_api("patch", url, actor=self.member,
                                        data={"priority": "scheduled"}).data["priority"], "scheduled")
-        main = self.add_item(self.community.entity, audience="members", priority="main", longitude=144)
+        main = self.add_item(self.member.entity, priority="main", longitude=144)
         high = self.add_item(self.community.entity, audience="members", priority="high")
         low = self.add_item(self.community.entity, audience="members", priority="low")
         self.add_item(self.community.entity, audience="members", priority="high", longitude=145)
-        self.add_item(self.community.entity, priority="main", longitude=146)
+        self.add_item(self.community.entity, priority="high")
         self.add_item(self.member.entity, priority="low", longitude=130)
 
         def ids(response):
@@ -339,11 +339,41 @@ class ItemAPITests(TestCase):
                          {str(main.pk), str(high.pk), str(personal)})
         in_bounds_outside_footprint.delete()
         self.assertEqual(ids(self.viewport(self.member, zoom=2, handle="manila-riders")),
-                         {str(main.pk), str(high.pk)})
-        self.assertEqual(ids(self.viewport(self.member, zoom=2, handle="mapmember")), {str(personal)})
+                         {str(high.pk)})
+        self.assertEqual(ids(self.viewport(self.member, zoom=2, handle="mapmember")), {str(main.pk), str(personal)})
         self.assertEqual(ids(self.viewport(self.outsider, zoom=2)), set())
         self.membership.delete()
-        self.assertEqual(ids(self.viewport(self.member, zoom=2)), {str(personal)})
+        self.assertEqual(ids(self.viewport(self.member, zoom=2)), {str(main.pk), str(personal)})
+
+    def test_main_priority_is_reserved_for_personal_pins(self):
+        data = {**_PLACE, "entity_id": str(self.community.entity_id), "audience": "members"}
+        result = self.call_api("post", "/items/", actor=self.owner, data={**data, "priority": "main"})
+        self.assertEqual(result.status_code, 400)
+        self.assertIn("priority", result.data)
+        result = self.call_api("post", "/items/", actor=self.owner, data={**data, "priority": "high"})
+        self.assertEqual(result.status_code, 201)
+        pin_id = result.data["id"]
+        result = self.call_api("patch", f"/items/{pin_id}/", actor=self.admin, data={"priority": "main"})
+        self.assertEqual(result.status_code, 400)
+        self.assertIn("priority", result.data)
+        self.assertEqual(self.viewport(self.member, zoom=2).data["items"][0]["priority"], "high")
+        personal = self.call_api("post", "/items/", actor=self.owner, data={**_PLACE, "priority": "main"})
+        self.assertEqual(personal.status_code, 201)
+        self.assertEqual(personal.data["priority"], "main")
+
+    def test_existing_community_main_pins_migrate_to_high(self):
+        community_pin = self.add_item(self.community.entity, audience="members", priority="main", longitude=144)
+        private_pin = self.add_item(self.community.entity, priority="main")
+        personal_pin = self.add_item(self.owner.entity, priority="main")
+        self.assertEqual(self.viewport(self.member, zoom=2).data["items"], [])
+        migrate = import_module("maps.migrations.0006_cap_community_pin_priority").cap_community_pin_priority
+        migrate(apps, SimpleNamespace(connection=connection))
+        community_pin.refresh_from_db()
+        private_pin.refresh_from_db()
+        personal_pin.refresh_from_db()
+        self.assertEqual(community_pin.priority, "high")
+        self.assertEqual(private_pin.priority, "high")
+        self.assertEqual(personal_pin.priority, "main")
 
     def test_catalog_validates_config_and_preserves_retired_artwork(self):
         existing = self.add_item(self.owner.entity, icon_key="trail")

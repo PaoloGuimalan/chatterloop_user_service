@@ -11,7 +11,7 @@ from rest_framework.views import APIView
 from .item_access import ItemAccess, authorize_write
 from .item_serializers import (
     ItemCreateSerializer, ItemListSerializer, ItemReadSerializer, ItemScopeSerializer,
-    ItemSourcesSerializer, ItemWriteSerializer, item_source,
+    ItemSourcesSerializer, ItemWriteSerializer, item_source, validate_priority_for_owner,
 )
 from .item_viewport import ItemViewportSerializer, MAX_VIEWPORT_ITEMS, MIN_ZOOM, items_in_viewport
 from .models import Item
@@ -93,9 +93,12 @@ class ItemViewportView(ItemAPIView):
         owner = access.source(**scope.validated_data) if scope.validated_data else None
         bounds = viewport.validated_data
         items = access.visible_items().filter(entity=owner) if owner else access.feed()
-        always_visible = Q(entity=access.actor, entity__type="user") | Q(priority=Item.Priority.HIGH)
-        regular = items.exclude(priority=Item.Priority.MAIN)
-        main_items = list(items.filter(priority=Item.Priority.MAIN).order_by("id"))
+        main_priority = Q(entity__type="user", priority=Item.Priority.MAIN)
+        always_visible = Q(entity=access.actor, entity__type="user") | Q(
+            priority__in=(Item.Priority.MAIN, Item.Priority.HIGH),
+        )
+        regular = items.exclude(main_priority)
+        main_items = list(items.filter(main_priority).order_by("id"))
         always_visible_items = list(items_in_viewport(regular.filter(always_visible), bounds).order_by("id"))
         other_items = []
         if bounds["include_other_items"]:
@@ -146,6 +149,7 @@ class ItemListView(ItemAPIView):
         authorize_write(
             request, access.actor, owner, values.get("audience", Item.Audience.PRIVATE), creating=True,
         )
+        validate_priority_for_owner(owner, values.get("priority"))
         created = True
         if item_id is None:
             item = Item.objects.create(entity=owner, **values)
@@ -179,6 +183,7 @@ class ItemDetailView(ItemAPIView):
         serializer = ItemWriteSerializer(item, data=request.data, partial=True, context={"icons": icons})
         serializer.is_valid(raise_exception=True)
         values = serializer.validated_data
+        validate_priority_for_owner(visible.entity, values.get("priority"))
         if values.get("audience", item.audience) != item.audience:
             authorize_write(request, access.actor, visible.entity, values["audience"], creating=False)
         for field, value in values.items():

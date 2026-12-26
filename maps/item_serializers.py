@@ -40,6 +40,11 @@ def item_source(entity, *, realm=None):
     }
 
 
+def validate_priority_for_owner(owner, priority):
+    if owner.type != "user" and priority == Item.Priority.MAIN:
+        raise serializers.ValidationError({"priority": "High is the highest priority for community pins."})
+
+
 class ItemReadSerializer(serializers.ModelSerializer):
     source = serializers.SerializerMethodField()
     icon = serializers.SerializerMethodField()
