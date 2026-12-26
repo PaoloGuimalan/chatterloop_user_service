@@ -98,6 +98,7 @@ class ItemAPITests(TestCase):
             "address": "Manila", "description": "Gate near the main road", "icon_key": "trail",
         })
         self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["priority"], "low")
         item = response.data
         self.assertEqual(item["name"], "Favorite trail entrance")
         self.assertEqual(item["audience"], "private")
@@ -203,7 +204,7 @@ class ItemAPITests(TestCase):
         data = self.call_api("get", "/items/sources/", actor=self.admin).data
         self.assertTrue(data["personal"]["can_create"])
         self.assertEqual(data["personal"]["handle"], "mapadmin")
-        self.assertEqual(data["min_zoom"], 15)
+        self.assertEqual(data["min_zoom"], 12)
         self.assertEqual({row["handle"]: row["can_create"] for row in data["results"]}, {
             "manila-riders": True,
         })
@@ -270,8 +271,8 @@ class ItemAPITests(TestCase):
         self.add_item(self.owner.entity, name="Inside", latitude=14.583, longitude=120.974)
         self.add_item(self.owner.entity, name="Outside outline", latitude=14.606, longitude=120.998)
         bounds = {"west": -180, "east": 180, "south": -80, "north": 80}
-        self.assertEqual(self.viewport(self.owner, zoom=14.99, **bounds).data["items"], [])
-        self.assertEqual(self.viewport(self.owner, zoom=18, **bounds).status_code, 400)
+        self.assertEqual(len(self.viewport(self.owner, zoom=1, **bounds).data["items"]), 2)
+        self.assertEqual(len(self.viewport(self.owner, zoom=18, **bounds).data["items"]), 2)
         self.assertEqual(self.viewport(self.owner, north="nan").status_code, 400)
         self.assertEqual(self.viewport(self.owner, footprint="[[0]]").status_code, 400)
         footprint = "[[120.97,14.57],[121,14.57],[120.97,14.61]]"
@@ -291,7 +292,8 @@ class ItemAPITests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual({row["name"] for row in response.data["items"]}, {"West", "East"})
         Item.objects.bulk_create([
-            Item(id=uuid4(), entity=self.owner.entity, ranking_score=i, **_PLACE)
+            Item(id=uuid4(), entity=self.community.entity, audience=Item.Audience.MEMBERS,
+                 ranking_score=i, **_PLACE)
             for i in range(MAX_VIEWPORT_ITEMS + 2)
         ])
         rows = self.viewport(self.owner).data
@@ -300,6 +302,48 @@ class ItemAPITests(TestCase):
         ids = [str(row["id"]) for row in rows["items"]]
         self.assertEqual(ids, sorted(ids))
         self.assertNotIn("ranking_score", rows["items"][0])
+
+    def test_priority_validation_and_visibility_at_every_zoom(self):
+        response = self.call_api("post", "/items/", actor=self.member, data={
+            **_PLACE, "priority": "high",
+        })
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data["priority"], "high")
+        personal = response.data["id"]
+        url = f"/items/{personal}/"
+        self.assertEqual(self.call_api("patch", url, actor=self.member,
+                                       data={"priority": "highest"}).status_code, 400)
+        self.assertEqual(self.call_api("patch", url, actor=self.member,
+                                       data={"priority": "scheduled"}).data["priority"], "scheduled")
+        main = self.add_item(self.community.entity, audience="members", priority="main", longitude=144)
+        high = self.add_item(self.community.entity, audience="members", priority="high")
+        low = self.add_item(self.community.entity, audience="members", priority="low")
+        self.add_item(self.community.entity, audience="members", priority="high", longitude=145)
+        self.add_item(self.community.entity, priority="main", longitude=146)
+        self.add_item(self.member.entity, priority="low", longitude=130)
+
+        def ids(response):
+            self.assertEqual(response.status_code, 200)
+            return {str(row["id"]) for row in response.data["items"]}
+
+        self.assertEqual(ids(self.viewport(self.member, zoom=2)),
+                         {str(main.pk), str(high.pk), str(personal)})
+        self.assertEqual(ids(self.viewport(self.member, zoom=12)),
+                         {str(main.pk), str(high.pk), str(low.pk), str(personal)})
+        in_bounds_outside_footprint = self.add_item(
+            self.community.entity, audience="members", priority="high", latitude=14.606, longitude=120.998,
+        )
+        self.assertIn(str(in_bounds_outside_footprint.pk), ids(self.viewport(self.member, zoom=2)))
+        footprint = "[[120.97,14.57],[121,14.57],[121,14.585],[120.97,14.605]]"
+        self.assertEqual(ids(self.viewport(self.member, zoom=2, footprint=footprint)),
+                         {str(main.pk), str(high.pk), str(personal)})
+        in_bounds_outside_footprint.delete()
+        self.assertEqual(ids(self.viewport(self.member, zoom=2, handle="manila-riders")),
+                         {str(main.pk), str(high.pk)})
+        self.assertEqual(ids(self.viewport(self.member, zoom=2, handle="mapmember")), {str(personal)})
+        self.assertEqual(ids(self.viewport(self.outsider, zoom=2)), set())
+        self.membership.delete()
+        self.assertEqual(ids(self.viewport(self.member, zoom=2)), {str(personal)})
 
     def test_catalog_validates_config_and_preserves_retired_artwork(self):
         existing = self.add_item(self.owner.entity, icon_key="trail")

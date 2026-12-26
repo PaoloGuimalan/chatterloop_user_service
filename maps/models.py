@@ -66,6 +66,12 @@ class Item(models.Model):
         CONNECTIONS = "connections", "Connections"
         MEMBERS = "members", "Members"
 
+    class Priority(models.TextChoices):
+        MAIN = "main", "Main"
+        HIGH = "high", "High"
+        SCHEDULED = "scheduled", "Scheduled"
+        LOW = "low", "Low"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     entity = models.ForeignKey("entity.Entity", on_delete=models.CASCADE, related_name="map_items")
     kind = models.CharField(max_length=16, choices=Kind.choices, default=Kind.PLACE)
@@ -75,6 +81,7 @@ class Item(models.Model):
     latitude = models.FloatField()
     longitude = models.FloatField()
     icon_key = models.SlugField(max_length=64, default="pin")
+    priority = models.CharField(max_length=9, choices=Priority.choices, default=Priority.LOW)
     audience = models.CharField(max_length=16, choices=Audience.choices, default=Audience.PRIVATE)
     ranking_score = models.FloatField(default=0.0)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -85,11 +92,16 @@ class Item(models.Model):
         indexes = [
             models.Index(fields=("entity", "-created_at", "id"), name="map_item_owner_created_idx"),
             models.Index(fields=("latitude", "longitude"), name="map_item_coordinates_idx"),
+            models.Index(fields=("entity", "id"), condition=models.Q(priority="main"), name="map_item_main_owner_idx"),
         ]
         constraints = [
             models.CheckConstraint(condition=models.Q(latitude__range=(-90, 90)), name="map_item_valid_latitude"),
             models.CheckConstraint(condition=models.Q(longitude__range=(-180, 180)), name="map_item_valid_longitude"),
             models.CheckConstraint(condition=models.Q(kind__in=("place",)), name="map_item_known_kind"),
+            models.CheckConstraint(
+                condition=models.Q(priority__in=("main", "high", "scheduled", "low")),
+                name="map_item_known_priority",
+            ),
             models.CheckConstraint(
                 condition=models.Q(audience__in=("private", "connections", "members")),
                 name="map_item_known_audience",

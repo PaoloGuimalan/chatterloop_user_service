@@ -11,8 +11,8 @@ from rest_framework import serializers
 from .serializers import _finite_coordinate
 
 
-MIN_ZOOM = 15
-MAX_VIEWPORT_SPAN = 0.25  # Longitude and Mercator latitude degrees.
+MIN_ZOOM = 12
+MAX_VIEWPORT_SPAN = 2.0  # Longitude and Mercator latitude degrees.
 MAX_VIEWPORT_ITEMS = 100
 _MERCATOR_LATITUDE = 85.05112878
 
@@ -85,10 +85,10 @@ class ItemViewportSerializer(serializers.Serializer):
         width = east - west if west <= east else east + 360 - west
         if width <= 0 or south >= north:
             raise serializers.ValidationError({"bounds": "Send a viewport with positive width and height."})
-        if attrs["zoom"] >= MIN_ZOOM:
-            height = _project_latitude(north) - _project_latitude(south)
-            if not 0 < height <= MAX_VIEWPORT_SPAN or width > MAX_VIEWPORT_SPAN:
-                raise serializers.ValidationError({"bounds": "The viewport exceeds the supported map item area."})
+        height = _project_latitude(north) - _project_latitude(south)
+        attrs["include_other_items"] = (
+            attrs["zoom"] >= MIN_ZOOM and 0 < height <= MAX_VIEWPORT_SPAN and width <= MAX_VIEWPORT_SPAN
+        )
         if "footprint" in attrs:
             try:
                 attrs["edges"] = _viewport_edges(attrs.pop("footprint"), attrs)

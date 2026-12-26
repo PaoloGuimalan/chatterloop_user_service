@@ -91,13 +91,23 @@ class ItemViewportView(ItemAPIView):
         scope.is_valid(raise_exception=True)
         viewport.is_valid(raise_exception=True)
         owner = access.source(**scope.validated_data) if scope.validated_data else None
-        data = {"source": item_source(owner) if owner else None, "items": [], "truncated": False}
-        if viewport.validated_data["zoom"] >= MIN_ZOOM:
-            items = access.visible_items().filter(entity=owner) if owner else access.feed()
-            rows = list(items_in_viewport(items, viewport.validated_data).order_by("id")[:MAX_VIEWPORT_ITEMS + 1])
-            data["items"] = self.serialize(rows[:MAX_VIEWPORT_ITEMS], access, many=True) if rows else []
-            data["truncated"] = len(rows) > MAX_VIEWPORT_ITEMS
-        return Response(data)
+        bounds = viewport.validated_data
+        items = access.visible_items().filter(entity=owner) if owner else access.feed()
+        always_visible = Q(entity=access.actor, entity__type="user") | Q(priority=Item.Priority.HIGH)
+        regular = items.exclude(priority=Item.Priority.MAIN)
+        main_items = list(items.filter(priority=Item.Priority.MAIN).order_by("id"))
+        always_visible_items = list(items_in_viewport(regular.filter(always_visible), bounds).order_by("id"))
+        other_items = []
+        if bounds["include_other_items"]:
+            other_items = list(
+                items_in_viewport(regular.exclude(always_visible), bounds).order_by("id")[:MAX_VIEWPORT_ITEMS + 1]
+            )
+        rows = main_items + always_visible_items + other_items[:MAX_VIEWPORT_ITEMS]
+        return Response({
+            "source": item_source(owner) if owner else None,
+            "items": self.serialize(rows, access, many=True) if rows else [],
+            "truncated": len(other_items) > MAX_VIEWPORT_ITEMS,
+        })
 
 
 class ItemListView(ItemAPIView):

@@ -49,7 +49,7 @@ class ItemReadSerializer(serializers.ModelSerializer):
         model = Item
         fields = (
             "id", "kind", "name", "description", "address", "latitude", "longitude",
-            "icon_key", "icon", "audience", "source", "can_edit", "created_at", "updated_at",
+            "icon_key", "icon", "priority", "audience", "source", "can_edit", "created_at", "updated_at",
         )
 
     def get_source(self, item):
@@ -69,6 +69,7 @@ class ItemWriteSerializer(CoordinateSerializer):
     description = serializers.CharField(max_length=1000, allow_blank=True, required=False)
     address = serializers.CharField(max_length=500, allow_blank=True, required=False)
     icon_key = serializers.SlugField(max_length=64, required=False)
+    priority = serializers.ChoiceField(choices=Item.Priority.values, required=False)
     audience = serializers.ChoiceField(choices=Item.Audience.values, required=False)
 
     def to_internal_value(self, data):
