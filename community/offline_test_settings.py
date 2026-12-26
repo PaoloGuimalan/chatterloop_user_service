@@ -16,6 +16,8 @@ INSTALLED_APPS = [
     *INSTALLED_APPS,
     "interests",
     "diary",
+    "maps",
     "community.offline_test_settings.OfflineNewsfeedConfig",
 ]  # noqa: F405
+MIGRATION_MODULES = {**MIGRATION_MODULES, "maps": None}  # noqa: F405
 REST_FRAMEWORK = {"DEFAULT_AUTHENTICATION_CLASSES": [], "UNAUTHENTICATED_USER": None}

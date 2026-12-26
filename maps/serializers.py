@@ -20,6 +20,13 @@ class CoordinateSerializer(serializers.Serializer):
     longitude = serializers.FloatField(min_value=-180, max_value=180, validators=[_finite_coordinate])
 
 
+class PlaceSelectionSerializer(CoordinateSerializer):
+    latitude = serializers.FloatField(min_value=-90, max_value=90, validators=[_finite_coordinate], required=False)
+    longitude = serializers.FloatField(min_value=-180, max_value=180, validators=[_finite_coordinate], required=False)
+    place_id = serializers.UUIDField(required=False)
+    place_token = serializers.CharField(required=False, max_length=4096)
+
+
 class DirectionsSerializer(serializers.Serializer):
     origin = CoordinateSerializer()
     destination = CoordinateSerializer()

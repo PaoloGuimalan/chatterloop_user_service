@@ -1,0 +1,122 @@
+from django.db import transaction
+from django.db.models import Case, CharField, Exists, F, OuterRef, When
+from django.shortcuts import get_object_or_404
+from rest_framework import serializers, status
+from rest_framework.response import Response
+
+from entity.utils import entity_side_is_visible
+from newsfeed.models import Post, PostKind
+from newsfeed.serializers import PostSerializer
+from newsfeed.services.post_cards import read_only_post_cards
+from newsfeed.services.post_kinds import live_kinds_filter
+from newsfeed.services.post_visibility import visible_posts_filter
+
+from .item_views import ItemAPIView, ItemPagination
+from .item_viewport import MAX_VIEWPORT_ITEMS, items_in_viewport
+from .models import Place
+from .places import place_data, post_map_info, resolve_place
+from .serializers import PlaceSelectionSerializer
+
+
+_MAP_CONTENT_KINDS = (PostKind.FEED, PostKind.MOMENT)
+
+
+def public_map_posts(blocked_ids):
+    return Post.objects.filter(
+        visible_posts_filter(None), live_kinds_filter(_MAP_CONTENT_KINDS), entity_side_is_visible("entity"),
+        privacy_status="public", approval=1, deleted_at=None, is_archived=False,
+    ).exclude(entity_id__in=blocked_ids)
+
+
+def content_in_viewport(blocked_ids, bounds, bookmarked_place_ids):
+    if not bounds["include_other_items"]:
+        return {"places": [], "content_pins": [], "content_truncated": False}
+    posts = public_map_posts(blocked_ids)
+    places = items_in_viewport(Place.objects.exclude(pk__in=bookmarked_place_ids), bounds).filter(
+        Exists(posts.filter(map_place_id=OuterRef("pk"))),
+    ).order_by("pk")
+    places = list(places[:MAX_VIEWPORT_ITEMS + 1])
+    pins = items_in_viewport(posts.filter(map_latitude__isnull=False).alias(
+        latitude=F("map_latitude"), longitude=F("map_longitude"),
+    ), bounds).order_by("-date_posted", "-pk").values(
+        "post_id", "on_feed", latitude=F("map_latitude"), longitude=F("map_longitude"),
+        moment_author_id=Case(When(on_feed=PostKind.MOMENT, is_anonymous=False, then=F("entity_id")), output_field=CharField()),
+    )
+    pins = list(pins[:MAX_VIEWPORT_ITEMS + 1])
+    return {
+        "places": [place_data(place) for place in places[:MAX_VIEWPORT_ITEMS]],
+        "content_pins": pins[:MAX_VIEWPORT_ITEMS],
+        "content_truncated": len(places) > MAX_VIEWPORT_ITEMS or len(pins) > MAX_VIEWPORT_ITEMS,
+    }
+
+
+class PlaceDetailView(ItemAPIView):
+    def get(self, request, place_id):
+        access = self.get_access(request)
+        place = get_object_or_404(Place, pk=place_id)
+        count = public_map_posts(access.blocked).filter(map_place=place).count()
+        return Response({**place_data(place), "post_count": count})
+
+
+class PlacePostsView(ItemAPIView):
+    def get(self, request, place_id):
+        access = self.get_access(request)
+        place = get_object_or_404(Place, pk=place_id)
+        posts = read_only_post_cards(public_map_posts(access.blocked).filter(map_place=place)).order_by("-date_posted", "-pk")
+        paginator = ItemPagination()
+        page = paginator.paginate_queryset(posts, request, view=self)
+        return paginator.get_paginated_response(PostSerializer(
+            page, many=True, context={"request": request, "suppress_link_previews": True},
+        ).data)
+
+
+class PostLocationSerializer(PlaceSelectionSerializer):
+    item_id = serializers.UUIDField(required=False)
+
+    def validate(self, attrs):
+        coordinate_fields = {"latitude", "longitude"}.intersection(attrs)
+        selector_count = len({"place_id", "place_token", "item_id"}.intersection(attrs)) + bool(coordinate_fields)
+        if selector_count != 1 or (coordinate_fields and len(coordinate_fields) != 2):
+            raise serializers.ValidationError("Choose a searched place, saved map item, or coordinate pair.")
+        extra = set(self.initial_data) - self.fields.keys()
+        if extra:
+            raise serializers.ValidationError({key: "This field cannot be set." for key in extra})
+        return attrs
+
+
+class PostLocationView(ItemAPIView):
+    def owned_post(self, actor, post_id, *, live=False):
+        posts = Post.objects.select_for_update().filter(
+            pk=post_id, entity=actor, deleted_at=None, on_feed__in=_MAP_CONTENT_KINDS,
+        )
+        if live:
+            posts = posts.filter(live_kinds_filter(_MAP_CONTENT_KINDS), is_archived=False)
+        return get_object_or_404(posts)
+
+    @transaction.atomic
+    def put(self, request, post_id):
+        access = self.get_access(request)
+        post = self.owned_post(access.actor, post_id, live=True)
+        serializer = PostLocationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        values = serializer.validated_data
+        place = None
+        latitude, longitude = values.get("latitude"), values.get("longitude")
+        if "item_id" in values:
+            item = get_object_or_404(access.visible_items(), pk=values["item_id"])
+            if item.place_id:
+                place = item.place
+            else:
+                latitude, longitude = item.latitude, item.longitude
+        else:
+            place = resolve_place(place_id=values.get("place_id"), place_token=values.get("place_token"))
+        Post.objects.filter(pk=post.pk).update(map_place=place, map_latitude=latitude, map_longitude=longitude)
+        post.map_place, post.map_latitude, post.map_longitude = place, latitude, longitude
+        return Response(post_map_info(post))
+
+    @transaction.atomic
+    def delete(self, request, post_id):
+        access = self.get_access(request)
+        post = self.owned_post(access.actor, post_id)
+        Post.objects.filter(pk=post.pk).update(map_place=None, map_latitude=None, map_longitude=None)
+        return Response(status=status.HTTP_204_NO_CONTENT)

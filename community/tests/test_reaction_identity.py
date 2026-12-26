@@ -86,7 +86,7 @@ class ViewerReactionIdentityTests(unittest.TestCase):
                 "interests",
             )
         }
-        post._state.fields_cache.update(map_info=None, score=None)
+        post._state.fields_cache.update(score=None)
         post.entity_reaction = "emoji"
         if model is Post:
             item = post

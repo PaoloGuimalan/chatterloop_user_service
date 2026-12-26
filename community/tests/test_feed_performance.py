@@ -19,9 +19,9 @@ from bot.models import Bot
 from community.models import Member, Realm
 from entity.models import Entity, PermissionCatalogEntry, Role, RolePermission
 from interests.models import Interest, PostInterestLink
+from maps.models import Place
 from newsfeed.models import (
     Emoji,
-    MapView,
     Post,
     PostPrivacy,
     PostReference,
@@ -49,11 +49,11 @@ class FeedPerformanceTests(unittest.TestCase):
             Realm,
             Bot,
             Member,
+            Place,
             Post,
             PostTag,
             PostPrivacy,
             PostReference,
-            MapView,
             Emoji,
             PreviewCount,
             PostScore,
@@ -198,12 +198,11 @@ class FeedPerformanceTests(unittest.TestCase):
             entity=self.entities["user"], user=SimpleNamespace(is_authenticated=True)
         )
         baseline = (
-            Post.objects.select_related("entity", "score")
+            Post.objects.select_related("entity", "score", "map_place")
             .prefetch_related(
                 "tagging__entity__realms",
                 "privacy_users",
                 "references",
-                "map_info",
                 "preview",
             )
             .annotate(

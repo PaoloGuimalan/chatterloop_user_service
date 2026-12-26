@@ -1,5 +1,6 @@
 from django.urls import path, re_path
 from .item_views import ItemDetailView, ItemListView, ItemSourcesView, ItemViewportView, PinIconCatalogView
+from .place_views import PlaceDetailView, PlacePostsView, PostLocationView
 from .views import DirectionsView, PlaceSearchView, ThemeDetailView, ThemeListView
 
 
@@ -12,6 +13,9 @@ navigation_urlpatterns = [
 
 urlpatterns = [
     *navigation_urlpatterns,
+    path("places/<uuid:place_id>/", PlaceDetailView.as_view(), name="place-detail"),
+    path("places/<uuid:place_id>/posts/", PlacePostsView.as_view(), name="place-posts"),
+    path("posts/<str:post_id>/location/", PostLocationView.as_view(), name="post-location"),
     path("pin-icons/", PinIconCatalogView.as_view(), name="pin-icon-list"),
     path("items/", ItemListView.as_view(), name="item-list"),
     path("items/sources/", ItemSourcesView.as_view(), name="item-sources"),

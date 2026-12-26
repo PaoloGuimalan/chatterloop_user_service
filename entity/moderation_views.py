@@ -171,9 +171,9 @@ class ModerationDetailView(APIView):
         # serializer raises rather than omitting them.
         viewer = getattr(request, "entity", None)
         post = (
-            Post.objects.select_related("entity", "score")
+            Post.objects.select_related("entity", "score", "map_place")
             .prefetch_related(
-                "tagging", "privacy_users", "references", "map_info", "preview"
+                "tagging", "privacy_users", "references", "preview"
             )
             .annotate(
                 is_saved=Exists(

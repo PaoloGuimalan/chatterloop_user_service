@@ -27,13 +27,13 @@ def load_post_cards(queryset, *, prefetch=True):
     ordering, pagination and viewer annotations before evaluating the queryset.
     """
     queryset = queryset.select_related(
-        "entity__users", "entity__realms", "entity__bots", "score", "map_info"
+        "entity__users", "entity__realms", "entity__bots", "score", "map_place"
     )
     return queryset.prefetch_related(*_post_card_prefetches()) if prefetch else queryset
 
 
 def prefetch_post_cards(posts):
-    prefetch_related_objects(posts, *_post_card_prefetches())
+    prefetch_related_objects(posts, "map_place", *_post_card_prefetches())
 
 
 def read_only_post_cards(queryset):

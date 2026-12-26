@@ -113,6 +113,7 @@ def _step(step, coordinate_count):
 
 class GeoapifyService:
     name = "Geoapify"
+    provider = "geoapify"
     default_directions_mode = "drive"
     directions_modes = _ROAD_MODES + (
         "walk", "hike", "bicycle", "mountain_bike", "road_bike", "motorcycle", "scooter",
@@ -166,12 +167,16 @@ class GeoapifyService:
             places = []
             for item in _list(data["results"])[:limit]:
                 address = _text(item["formatted"])
-                places.append({
-                    "name": item.get("name") or item.get("address_line1") or address,
-                    "address": address,
+                place = {
+                    "name": _text(item.get("name") or item.get("address_line1") or address)[:250],
+                    "address": address[:500],
                     "latitude": _coordinate(item["lat"], 90),
                     "longitude": _coordinate(item["lon"], 180),
-                })
+                }
+                external_id = item.get("place_id")
+                if isinstance(external_id, str) and external_id.strip() and len(external_id.strip()) <= 255:
+                    place.update(provider=self.provider, external_id=external_id.strip())
+                places.append(place)
         except (KeyError, AttributeError, TypeError, ValueError):
             raise _invalid_response() from None
         return {"places": places, "attribution": _ATTRIBUTION}

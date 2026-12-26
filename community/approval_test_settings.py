@@ -3,7 +3,7 @@
 from community.offline_test_settings import *  # noqa: F403
 
 MIGRATION_MODULES = {app.rsplit(".", 1)[-1]: None for app in (
-    "core", "entity", "user", "community", "bot", "interests", "diary", "newsfeed",
+    "core", "entity", "user", "community", "bot", "interests", "diary", "newsfeed", "maps",
 )}
 ROOT_URLCONF = __name__
 urlpatterns = []

@@ -3,6 +3,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import Theme
+from .places import search_places
 from .serializers import DirectionsSerializer, PlaceSearchSerializer
 from .services import get_maps_service
 from .services.errors import MapsServiceError
@@ -33,7 +34,7 @@ class PlaceSearchView(MapsNavigationView):
     def get(self, request):
         search = PlaceSearchSerializer(data=request.query_params)
         search.is_valid(raise_exception=True)
-        return Response(get_maps_service().search_places(
+        return Response(search_places(
             search.validated_data["q"], search.validated_data["limit"],
         ))
 

@@ -140,10 +140,25 @@ class Post(models.Model):
     interests = models.ManyToManyField(
         Interest, through="interests.PostInterestLink", blank=True, related_name="posts"
     )
+    map_place = models.ForeignKey(
+        "maps.Place", null=True, blank=True, on_delete=models.PROTECT, related_name="posts",
+    )
+    map_latitude = models.FloatField(null=True, blank=True)
+    map_longitude = models.FloatField(null=True, blank=True)
 
     class Meta:
-        constraints = [models.CheckConstraint(condition=Q(approval__in=[0, 1, 2]), name="post_approval_valid")]
+        constraints = [
+            models.CheckConstraint(condition=Q(approval__in=[0, 1, 2]), name="post_approval_valid"),
+            models.CheckConstraint(
+                condition=Q(map_latitude__isnull=True, map_longitude__isnull=True)
+                | Q(map_place__isnull=True, map_latitude__isnull=False, map_longitude__isnull=False,
+                    map_latitude__range=(-90, 90), map_longitude__range=(-180, 180)),
+                name="post_valid_map_location",
+            ),
+        ]
         indexes = [
+            models.Index(fields=["map_latitude", "map_longitude"], name="post_map_coordinates_idx",
+                         condition=Q(map_latitude__isnull=False)),
             models.Index(fields=["approval", "date_posted"], name="post_pending_approval_idx", condition=~Q(approval=1)),
             # Serves "which of these entities have a live moment/thought" (the
             # tray, the contacts thought lookup) and the author's moment
@@ -214,21 +229,6 @@ class PostReference(models.Model):
     @property
     def is_edited(self):
         return self.updated_at is not None
-
-
-class MapView(models.Model):
-    map_view_id = models.CharField(
-        max_length=150, default=uuid.uuid4, unique=True, primary_key=True
-    )
-    post = models.OneToOneField(
-        Post,
-        on_delete=models.CASCADE,
-        related_name="map_info",
-    )
-    status = models.BooleanField(default=False)
-    is_stationary = models.BooleanField(default=True)
-    latitude = models.FloatField(null=True, blank=True, default=None)
-    longitude = models.FloatField(null=True, blank=True, default=None)
 
 
 class Emoji(models.Model):

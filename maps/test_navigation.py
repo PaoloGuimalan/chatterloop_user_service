@@ -7,7 +7,7 @@ from django.db import IntegrityError, transaction
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
-from .models import Service
+from .models import Place, Service
 
 
 _ORIGIN = {"latitude": 14.5835, "longitude": 120.9799}
@@ -72,11 +72,27 @@ class MapsNavigationTests(TestCase):
         response = self.client.get("/places", {"q": " Mall ", "limit": 3})
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["places"], [{"name": "Mall", "address": "Mall, Pasay", **_DESTINATION}])
+        result, = response.json()["places"]
+        self.assertTrue(result.pop("place_token"))
+        self.assertEqual(result, {"name": "Mall", "address": "Mall, Pasay", **_DESTINATION})
+        self.assertFalse(Place.objects.exists())
         self.assertEqual(self.get.call_args.kwargs["params"]["text"], "Mall")
         self.assertEqual(self.get.call_args.kwargs["params"]["limit"], 3)
         self.assertNotIn("test-provider-key", response.content.decode())
         self.redis.eval.assert_called_once()
+
+    def test_search_prioritizes_saved_places_and_merges_provider_duplicates(self):
+        place = Place.objects.create(provider="geoapify", external_id="known", name="Mall Annex", address="Pasay", **_DESTINATION)
+        self.set_response({"results": [
+            {"name": "Other mall", "formatted": "Other mall, Pasay", "lat": 14.535, "lon": 120.982},
+            {"name": "Old mall name", "formatted": "Old address", "lat": 14.54, "lon": 120.99, "place_id": "known"},
+            {"name": "Old mall name", "formatted": "Old address", "lat": 14.54, "lon": 120.99, "place_id": "known"},
+        ]})
+        saved, other = self.client.get("/places", {"q": "Mall"}).json()["places"]
+        self.assertEqual((saved["place_id"], saved["name"], saved["latitude"]), (str(place.pk), place.name, place.latitude))
+        self.assertNotIn("place_token", saved)
+        self.assertNotIn("place_token", other)
+        self.assertEqual(other["name"], "Other mall")
 
     def test_search_can_return_no_places(self):
         self.set_response({"results": []})

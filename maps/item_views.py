@@ -16,6 +16,18 @@ from .item_serializers import (
 from .item_viewport import ItemViewportSerializer, MAX_VIEWPORT_ITEMS, MIN_ZOOM, items_in_viewport
 from .models import Item
 from .pin_icons import get_pin_icons
+from .places import resolve_place
+
+
+def one_bookmark_per_place(items, actor):
+    owned = {item.place_id for item in items if item.place_id and str(item.entity_id) == str(actor.pk)}
+    represented = set()
+    for item in items:
+        if item.place_id:
+            if item.place_id in represented or (item.place_id in owned and str(item.entity_id) != str(actor.pk)):
+                continue
+            represented.add(item.place_id)
+        yield item
 
 
 class ItemPagination(PageNumberPagination):
@@ -85,6 +97,8 @@ class ItemSourcesView(ItemAPIView):
 
 class ItemViewportView(ItemAPIView):
     def get(self, request):
+        from .place_views import content_in_viewport
+
         access = self.get_access(request)
         scope = ItemScopeSerializer(data=request.query_params)
         viewport = ItemViewportSerializer(data=request.query_params)
@@ -106,10 +120,15 @@ class ItemViewportView(ItemAPIView):
                 items_in_viewport(regular.exclude(always_visible), bounds).order_by("id")[:MAX_VIEWPORT_ITEMS + 1]
             )
         rows = main_items + always_visible_items + other_items[:MAX_VIEWPORT_ITEMS]
+        if owner is None:
+            rows = list(one_bookmark_per_place(rows, access.actor))
+        bookmarked = {item.place_id for item in rows if item.place_id}
+        content = content_in_viewport(access.blocked, bounds, bookmarked) if owner is None else {}
         return Response({
             "source": item_source(owner) if owner else None,
             "items": self.serialize(rows, access, many=True) if rows else [],
             "truncated": len(other_items) > MAX_VIEWPORT_ITEMS,
+            **content,
         })
 
 
@@ -150,16 +169,27 @@ class ItemListView(ItemAPIView):
             request, access.actor, owner, values.get("audience", Item.Audience.PRIVATE), creating=True,
         )
         validate_priority_for_owner(owner, values.get("priority"))
+        place = resolve_place(place_id=values.pop("place_id", None), place_token=values.pop("place_token", None), lock=True)
+        if place:
+            values.update(place_id=place.pk, latitude=place.latitude, longitude=place.longitude)
+            values.setdefault("name", place.name[:120])
+            values.setdefault("address", place.address)
         created = True
-        if item_id is None:
-            item = Item.objects.create(entity=owner, **values)
-        else:
-            try:
-                item, created = Item.objects.get_or_create(id=item_id, entity=owner, defaults=values)
-            except IntegrityError:
+        try:
+            with transaction.atomic():
+                if item_id is None:
+                    item = Item.objects.create(entity=owner, **values)
+                else:
+                    item, created = Item.objects.get_or_create(id=item_id, entity=owner, defaults=values)
+        except IntegrityError:
+            existing = Item.objects.filter(entity=owner, place=place).first() if place else None
+            if existing:
+                raise ItemIdentifierConflict({"detail": "This place is already saved.", "item_id": str(existing.pk)}) from None
+            if item_id and Item.objects.filter(pk=item_id).exists():
                 raise ItemIdentifierConflict() from None
-            if not created and any(getattr(item, field) != value for field, value in values.items()):
-                raise ItemIdentifierConflict()
+            raise
+        if not created and any(getattr(item, field) != value for field, value in values.items()):
+            raise ItemIdentifierConflict()
         result = access.visible_items().get(pk=item.pk)
         return Response(self.serialize(result, access, icons=icons),
                         status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)

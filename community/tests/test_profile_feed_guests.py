@@ -20,8 +20,9 @@ from community.models import Member, Realm, Type
 from entity.models import Block, Connection, Entity, Follow, PermissionCatalogEntry, EntityPermission, Role, RolePermission
 from entity.tests.permission_fixtures import create_permission
 from interests.models import Interest, PostInterestLink
+from maps.models import Place
 from newsfeed.models import (
-    Emoji, MapView, Post, PostPrivacy, PostReference, PostSave, PostScore,
+    Emoji, Post, PostPrivacy, PostReference, PostSave, PostScore,
     PostTag, PreviewCount, Reaction,
 )
 from newsfeed.views import NewsfeedProfileView
@@ -35,7 +36,7 @@ class GuestProfileFeedTests(unittest.TestCase):
         cls.enterClassContext(patch('entity.services.permission_catalog_cache._redis_delete'))
         cls.models = (
             Entity, Type, PermissionCatalogEntry, Role, RolePermission, EntityPermission, Account, Realm, Bot, Member, Connection, Follow, Block,
-            Post, PostTag, PostPrivacy, PostReference, MapView, Emoji,
+            Place, Post, PostTag, PostPrivacy, PostReference, Emoji,
             PreviewCount, PostScore, Interest, PostInterestLink, PostSave, Reaction,
         )
         with connection.schema_editor() as editor:

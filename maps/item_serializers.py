@@ -7,7 +7,8 @@ from entity.utils import get_entity_name, get_entity_profile_path, get_entity_pr
 
 from .models import Item
 from .pin_icons import DEFAULT_ICON
-from .serializers import CoordinateSerializer
+from .places import place_data
+from .serializers import PlaceSelectionSerializer
 
 
 def item_source(entity, *, realm=None):
@@ -50,16 +51,22 @@ class ItemReadSerializer(serializers.ModelSerializer):
     icon = serializers.SerializerMethodField()
     can_edit = serializers.SerializerMethodField()
     priority = serializers.SerializerMethodField()
+    place_id = serializers.UUIDField(read_only=True)
+    place = serializers.SerializerMethodField()
 
     class Meta:
         model = Item
         fields = (
             "id", "kind", "name", "description", "address", "latitude", "longitude",
             "icon_key", "icon", "priority", "audience", "source", "can_edit", "created_at", "updated_at",
+            "place_id", "place",
         )
 
     def get_source(self, item):
         return item_source(item.entity)
+
+    def get_place(self, item):
+        return place_data(item.place) if item.place_id else None
 
     def get_icon(self, item):
         return self.context["icons"].get(item.icon_key, self.context["icons"].get("pin", DEFAULT_ICON))
@@ -79,8 +86,9 @@ class ItemReadSerializer(serializers.ModelSerializer):
         return item.entity.realms.type == "community" and item.realm_manager
 
 
-class ItemWriteSerializer(CoordinateSerializer):
-    name = serializers.CharField(max_length=120)
+class ItemWriteSerializer(PlaceSelectionSerializer):
+    place_id = serializers.UUIDField(required=False, allow_null=True)
+    name = serializers.CharField(max_length=120, required=False)
     description = serializers.CharField(max_length=1000, allow_blank=True, required=False)
     address = serializers.CharField(max_length=500, allow_blank=True, required=False)
     icon_key = serializers.SlugField(max_length=64, required=False)
@@ -100,6 +108,25 @@ class ItemWriteSerializer(CoordinateSerializer):
         if not self.context["icons"].get(key, {}).get("is_active"):
             raise serializers.ValidationError("Choose an active map icon.")
         return key
+
+    def validate(self, attrs):
+        if attrs.get("place_id") and "place_token" in attrs:
+            raise serializers.ValidationError({"place_id": "Choose a place ID or a search result."})
+        if self.instance is None:
+            if not attrs.get("place_id") and "place_token" not in attrs:
+                missing = {field: "This field is required." for field in ("name", "latitude", "longitude") if field not in attrs}
+                if missing:
+                    raise serializers.ValidationError(missing)
+        elif "place_token" in attrs or attrs.get("place_id") not in (None, self.instance.place_id):
+            raise serializers.ValidationError({"place_id": "Save a new bookmark to change the linked place."})
+        elif self.instance.place_id:
+            if "place_id" in attrs and attrs["place_id"] is None:
+                if not {"latitude", "longitude"}.issubset(attrs):
+                    raise serializers.ValidationError({"place_id": "Provide coordinates for the custom pin."})
+            elif any(attrs.get(field, getattr(self.instance, field)) != getattr(self.instance, field)
+                     for field in ("latitude", "longitude")):
+                raise serializers.ValidationError({"place_id": "A linked bookmark uses the place's coordinates."})
+        return attrs
 
 
 class ItemCreateSerializer(ItemWriteSerializer):

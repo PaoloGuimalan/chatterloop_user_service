@@ -5,7 +5,6 @@ from .models import (
     PostTag,
     PostPrivacy,
     PostReference,
-    MapView,
     Emoji,
     PreviewCount,
     Comment,
@@ -106,12 +105,6 @@ class PostReferenceSerializer(serializers.ModelSerializer):
         list_serializer_class = OrderedPostReferences
 
 
-class MapInfoSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = MapView
-        fields = "__all__"
-
-
 class PreviewCountSerializer(serializers.ModelSerializer):
     class Meta:
         model = PreviewCount
@@ -168,7 +161,7 @@ class PostSerializer(CommunityContributionMixin, serializers.ModelSerializer):
     tagging = PostTagSerializer(many=True, read_only=True)
     privacy_entity = PostPrivacySerializer(many=True, read_only=True)
     references = PostReferenceSerializer(many=True, read_only=True)
-    map_info = MapInfoSerializer(read_only=True)
+    map_info = serializers.SerializerMethodField()
     preview = PreviewCountSerializer(read_only=True, many=True)
     entity_reaction = serializers.CharField()
     entity = EntitySerializer(read_only=True)
@@ -177,6 +170,11 @@ class PostSerializer(CommunityContributionMixin, serializers.ModelSerializer):
     link_preview = serializers.SerializerMethodField()
     feed_reason = serializers.SerializerMethodField()
     is_edited = serializers.BooleanField(read_only=True)
+
+    def get_map_info(self, post):
+        from maps.places import post_map_info
+
+        return post_map_info(post)
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -223,7 +221,7 @@ class PostSerializer(CommunityContributionMixin, serializers.ModelSerializer):
 
     class Meta:
         model = Post
-        fields = "__all__"
+        exclude = ("map_place", "map_latitude", "map_longitude")
 
         read_only_fields = ["is_edited", "approval"]
         list_serializer_class = PostCardListSerializer

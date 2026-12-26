@@ -1,13 +1,33 @@
 from django import forms
 from django.contrib import admin
+from django.db import transaction
 
-from .models import Service, Theme
+from .models import Item, Place, Service, Theme
 
 
 @admin.register(Theme)
 class ThemeAdmin(admin.ModelAdmin):
     list_display = ("name",)
     search_fields = ("name", "description")
+
+
+@admin.register(Place)
+class PlaceAdmin(admin.ModelAdmin):
+    list_display = ("name", "provider", "is_verified", "owner")
+    search_fields = ("name", "address", "external_id")
+    readonly_fields = ("provider", "external_id", "is_verified", "owner")
+
+    def has_add_permission(self, request):
+        return False
+
+    @transaction.atomic
+    def save_model(self, request, obj, form, change):
+        changed = {"name", "address", "latitude", "longitude"}.intersection(form.changed_data)
+        if not changed:
+            return
+        obj.save(update_fields=changed)
+        if {"latitude", "longitude"}.intersection(changed):
+            Item.objects.filter(place=obj).update(latitude=obj.latitude, longitude=obj.longitude)
 
 
 class ServiceForm(forms.ModelForm):

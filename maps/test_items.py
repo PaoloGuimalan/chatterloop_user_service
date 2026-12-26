@@ -1,4 +1,5 @@
 from importlib import import_module
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -9,6 +10,7 @@ from django.core.exceptions import ValidationError
 from django.db import connection
 from django.test import TestCase
 from django.urls import resolve
+from django.utils.timezone import now
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from community.models import Member, Realm
@@ -16,10 +18,11 @@ from core.models import Variable
 from entity.models import Block, Connection, Entity, EntityPermission, PermissionCatalogEntry
 from entity.permissions import Permission
 from entity.roles import get_default_role
+from newsfeed.models import Post, PostKind, PostTag
 from user.models import Account
 
 from .item_viewport import MAX_VIEWPORT_ITEMS
-from .models import Item
+from .models import Item, Place
 
 
 _VIEW = {"west": 120.97, "east": 121.00, "south": 14.57, "north": 14.61, "zoom": 17}
@@ -73,7 +76,7 @@ class ItemAPITests(TestCase):
     def call_api(self, method, path, *, actor=None, data=None, query=None, acting_entity=None):
         url = path + ("?" + urlencode(query) if query else "")
         factory = APIRequestFactory()
-        if method in ("post", "patch"):
+        if method in ("post", "patch", "put"):
             request = getattr(factory, method)(url, data or {}, format="json")
         else:
             request = getattr(factory, method)(url)
@@ -90,6 +93,106 @@ class ItemAPITests(TestCase):
 
     def viewport(self, actor, **query):
         return self.call_api("get", "/items/viewport/", actor=actor, query={**_VIEW, **query})
+
+    def test_search_tokens_create_one_unclaimed_place_and_one_bookmark_per_owner(self):
+        candidate = {**_PLACE, "address": "Manila", "provider": "geoapify", "external_id": "trail-id"}
+        with patch("maps.places.get_maps_service") as provider:
+            provider.return_value.search_places.return_value = {"places": [candidate], "attribution": "Geoapify"}
+            token = self.call_api("get", "/places", actor=self.owner, query={"q": "Trail"}).data["places"][0]["place_token"]
+        self.assertFalse(Place.objects.exists())
+        rejected = self.call_api("post", "/items/", actor=self.owner, data={"place_token": token + "invalid"})
+        self.assertEqual(rejected.status_code, 400)
+        self.assertFalse(Place.objects.exists())
+        response = self.call_api("post", "/items/", actor=self.owner, data={
+            "place_token": token, "name": "Favorite trail", "latitude": -10, "longitude": 90,
+        })
+        self.assertEqual(response.status_code, 201, response.data)
+        place = Place.objects.get()
+        self.assertIsNone(place.owner_id)
+        self.assertFalse(place.is_verified)
+        item = response.data
+        self.assertEqual(item["name"], "Favorite trail")
+        self.assertEqual((item["place_id"], item["latitude"], item["longitude"]), (str(place.pk), place.latitude, place.longitude))
+        duplicate = self.call_api("post", "/items/", actor=self.owner, data={"place_token": token})
+        self.assertEqual(duplicate.status_code, 409)
+        self.assertEqual(str(duplicate.data["item_id"]), item["id"])
+        second = self.call_api("post", "/items/", actor=self.friend, data={"place_id": str(place.pk)})
+        self.assertEqual(second.status_code, 201, second.data)
+        self.assertEqual(second.data["name"], place.name)
+        self.assertEqual(Item.objects.filter(place=place).count(), 2)
+        self.assertEqual(Place.objects.count(), 1)
+        edit = self.call_api("patch", f"/items/{item['id']}/", actor=self.owner, data={"latitude": 16})
+        self.assertEqual(edit.status_code, 400)
+        detach = self.call_api("patch", f"/items/{item['id']}/", actor=self.owner, data={
+            "place_id": None, "latitude": 14.6, "longitude": 120.98,
+        })
+        self.assertIsNone(detach.data["place_id"])
+        self.assertEqual(detach.data["latitude"], 14.6)
+
+    def test_public_posts_and_moments_share_one_place_marker_and_keep_visibility(self):
+        place = Place.objects.create(provider="geoapify", external_id="trail-id", **_PLACE)
+        self.add_item(self.owner.entity, place=place, audience="connections")
+        self.add_item(self.friend.entity, place=place, name="My walk")
+        Connection.objects.create(
+            action_by=self.owner.entity, involved_entity=self.friend.entity, status=True, type="single",
+        )
+        base = {"entity": self.owner.entity, "file_type": "text", "content_type": "text"}
+        post = Post.objects.create(**base)
+        moment = Post.objects.create(**base, on_feed=PostKind.MOMENT, expires_at=now() + timedelta(hours=1))
+        for target in (post, moment):
+            url = f"/posts/{target.pk}/location/"
+            self.assertEqual(self.call_api("put", url, actor=self.friend, data={"place_id": str(place.pk)}).status_code, 404)
+            response = self.call_api("put", url, actor=self.owner, data={"place_id": str(place.pk)})
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data["place_id"], str(place.pk))
+        for values in (
+            {"privacy_status": "private"}, {"privacy_status": "connections"}, {"is_archived": True}, {"approval": 0},
+            {"on_feed": PostKind.MOMENT, "expires_at": now() - timedelta(minutes=1)},
+        ):
+            Post.objects.create(**base, map_place=place, **values)
+        self.community.is_private = True
+        self.community.save(update_fields=["is_private"])
+        community_post = Post.objects.create(**base, map_place=place)
+        PostTag.objects.create(post=community_post, entity=self.community.entity)
+        self.assertEqual(self.viewport(self.outsider, zoom=2).data["places"], [])
+        viewport = self.viewport(self.outsider).data
+        self.assertEqual([row["place_id"] for row in viewport["places"]], [str(place.pk)])
+        self.assertEqual(self.viewport(self.friend).data["places"], [])
+        self.assertEqual([row["name"] for row in self.viewport(self.friend).data["items"]], ["My walk"])
+        posts_url = f"/places/{place.pk}/posts/"
+        response = self.call_api("get", posts_url, actor=self.outsider)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual({row["post_id"] for row in response.data["results"]}, {post.pk, moment.pk})
+        self.assertTrue(all(row["map_info"]["place_id"] == str(place.pk) for row in response.data["results"]))
+        Block.objects.create(blocker=self.owner.entity, blocked=self.outsider.entity)
+        self.assertEqual(self.viewport(self.outsider).data["places"], [])
+        self.assertEqual(self.call_api("get", posts_url, actor=self.outsider).data["count"], 0)
+
+    def test_manual_post_location_uses_coordinates_without_creating_place(self):
+        post = Post.objects.create(entity=self.owner.entity, file_type="text", content_type="text")
+        url = f"/posts/{post.pk}/location/"
+        item = self.add_item(self.owner.entity)
+        response = self.call_api("put", url, actor=self.owner, data={"item_id": str(item.pk)})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIsNone(response.data["place_id"])
+        self.assertFalse(Place.objects.exists())
+        self.assertEqual(self.viewport(self.outsider).data["content_pins"][0]["post_id"], post.pk)
+        self.assertEqual(self.call_api("delete", url, actor=self.owner).status_code, 204)
+        self.assertEqual(self.viewport(self.outsider).data["content_pins"], [])
+
+    def test_publishing_a_search_result_creates_a_place_without_a_bookmark(self):
+        post = Post.objects.create(entity=self.owner.entity, file_type="text", content_type="text")
+        candidate = {**_PLACE, "address": "Manila", "provider": "geoapify", "external_id": "trail-id"}
+        with patch("maps.places.get_maps_service") as provider:
+            provider.return_value.search_places.return_value = {"places": [candidate], "attribution": "Geoapify"}
+            token = self.call_api("get", "/places", actor=self.owner, query={"q": "Trail"}).data["places"][0]["place_token"]
+        for _ in range(2):
+            result = self.call_api("put", f"/posts/{post.pk}/location/", actor=self.owner, data={"place_token": token})
+            self.assertEqual(result.status_code, 200, result.data)
+        place = Place.objects.get()
+        self.assertEqual(result.data["place_id"], str(place.pk))
+        self.assertIsNone(place.owner_id)
+        self.assertFalse(Item.objects.exists())
 
     def test_personal_crud_and_server_managed_fields(self):
         self.assertEqual(self.call_api("get", "/items/").status_code, 403)

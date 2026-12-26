@@ -58,7 +58,7 @@ class ItemAccess:
             .alias(accepted_connection=Exists(connections), realm_member=Exists(memberships))
             .annotate(realm_manager=Exists(managers))
             .filter(personal | shared | realm)
-            .select_related("entity__users", "entity__realms")
+            .select_related("entity__users", "entity__realms", "place")
         )
 
     def feed(self):
