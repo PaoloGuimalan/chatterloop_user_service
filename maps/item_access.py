@@ -63,7 +63,9 @@ class ItemAccess:
 
     def feed(self):
         return self.visible_items().filter(
-            Q(entity_id=self.actor.pk) | Q(entity__type="realm", audience=Item.Audience.MEMBERS),
+            Q(entity_id=self.actor.pk)
+            | Q(entity__type="user", audience=Item.Audience.CONNECTIONS)
+            | Q(entity__type="realm", audience=Item.Audience.MEMBERS),
         )
 
     def source(self, *, entity_id=None, handle=None):

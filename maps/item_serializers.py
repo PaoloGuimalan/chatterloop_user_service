@@ -49,6 +49,7 @@ class ItemReadSerializer(serializers.ModelSerializer):
     source = serializers.SerializerMethodField()
     icon = serializers.SerializerMethodField()
     can_edit = serializers.SerializerMethodField()
+    priority = serializers.SerializerMethodField()
 
     class Meta:
         model = Item
@@ -62,6 +63,15 @@ class ItemReadSerializer(serializers.ModelSerializer):
 
     def get_icon(self, item):
         return self.context["icons"].get(item.icon_key, self.context["icons"].get("pin", DEFAULT_ICON))
+
+    def get_priority(self, item):
+        if (
+            item.priority == Item.Priority.MAIN
+            and item.audience == Item.Audience.CONNECTIONS
+            and str(item.entity_id) != str(self.context["actor"].pk)
+        ):
+            return Item.Priority.HIGH
+        return item.priority
 
     def get_can_edit(self, item):
         if item.entity.type == "user":

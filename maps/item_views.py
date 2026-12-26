@@ -93,7 +93,7 @@ class ItemViewportView(ItemAPIView):
         owner = access.source(**scope.validated_data) if scope.validated_data else None
         bounds = viewport.validated_data
         items = access.visible_items().filter(entity=owner) if owner else access.feed()
-        main_priority = Q(entity__type="user", priority=Item.Priority.MAIN)
+        main_priority = Q(entity=access.actor, entity__type="user", priority=Item.Priority.MAIN)
         always_visible = Q(entity=access.actor, entity__type="user") | Q(
             priority__in=(Item.Priority.MAIN, Item.Priority.HIGH),
         )

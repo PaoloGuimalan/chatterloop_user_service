@@ -127,26 +127,47 @@ class ItemAPITests(TestCase):
         )
         url = f"/items/{item.id}/"
         self.assertEqual(self.call_api("get", url, actor=self.friend).status_code, 404)
+        self.assertEqual(self.viewport(self.friend).data["items"], [])
         edge.status = True
         edge.save(update_fields=["status"])
         self.assertEqual(self.call_api("get", url, actor=self.friend).status_code, 200)
         self.assertEqual(self.call_api("delete", url, actor=self.friend).status_code, 403)
         shared = self.call_api("get", "/items/", actor=self.friend, query={"scope": "shared"}).data
         self.assertEqual([str(row["id"]) for row in shared["results"]], [str(item.pk)])
-        self.assertEqual(self.viewport(self.friend).data["items"], [])
+        self.assertEqual([row["id"] for row in self.viewport(self.friend).data["items"]], [str(item.pk)])
+        self.assertEqual(self.viewport(self.friend, zoom=2).data["items"], [])
+        self.assertEqual(self.viewport(self.outsider).data["items"], [])
         self.assertEqual(len(self.viewport(self.friend, handle="mapowner").data["items"]), 1)
 
         block = Block.objects.create(blocker=self.owner.entity, blocked=self.friend.entity)
         self.assertEqual(self.call_api("get", url, actor=self.friend).status_code, 404)
+        self.assertEqual(self.viewport(self.friend).data["items"], [])
         self.assertEqual(self.viewport(self.friend, handle="mapowner").status_code, 404)
         self.assertEqual(self.call_api("get", "/items/", actor=self.friend, query={"scope": "shared"}).data["count"], 0)
         block.delete()
         Item.objects.filter(pk=item.pk).update(audience=Item.Audience.PRIVATE)
         self.assertEqual(self.call_api("get", url, actor=self.friend).status_code, 404)
+        self.assertEqual(self.viewport(self.friend).data["items"], [])
         self.assertEqual(self.viewport(self.friend, handle="mapowner").data["items"], [])
         Item.objects.filter(pk=item.pk).update(audience=Item.Audience.CONNECTIONS)
         edge.delete()
         self.assertEqual(self.call_api("get", url, actor=self.friend).status_code, 404)
+        self.assertEqual(self.viewport(self.friend).data["items"], [])
+
+    def test_shared_main_pins_are_high_priority_for_connections(self):
+        Connection.objects.create(
+            action_by=self.owner.entity, involved_entity=self.friend.entity, status=True, type="single",
+        )
+        nearby = self.add_item(self.owner.entity, audience="connections", priority="main")
+        distant = self.add_item(self.owner.entity, audience="connections", priority="main", longitude=144)
+        for scope in ({}, {"handle": "mapowner"}):
+            rows = self.viewport(self.friend, zoom=2, **scope).data["items"]
+            self.assertEqual([(row["id"], row["priority"]) for row in rows], [(str(nearby.pk), "high")])
+        shared = self.call_api("get", "/items/", actor=self.friend, query={"scope": "shared"}).data["results"]
+        self.assertEqual({row["priority"] for row in shared}, {"high"})
+        detail = self.call_api("get", f"/items/{distant.pk}/", actor=self.friend)
+        self.assertEqual(detail.data["priority"], "high")
+        self.assertEqual({row["priority"] for row in self.viewport(self.owner, zoom=2).data["items"]}, {"main"})
 
     def test_create_retry_uses_one_item_and_cannot_reassign_the_id(self):
         item_id = str(uuid4())
