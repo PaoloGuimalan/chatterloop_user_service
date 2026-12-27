@@ -21,20 +21,22 @@ def place_data(place):
     }
 
 
-def personal_bookmark_icons(actor, place_ids):
+def personal_bookmarks_by_place(actor, place_ids):
     if actor is None or not place_ids:
         return {}
-    return dict(Item.objects.filter(
-        entity=actor, place_id__in=place_ids, use_custom_place_icon=True,
-    ).exclude(entity__realms__type="community").values_list("place_id", "icon_key"))
+    bookmarks = Item.objects.filter(entity=actor, place_id__in=place_ids).exclude(
+        entity__realms__type="community",
+    ).values_list("place_id", "icon_key", "use_custom_place_icon")
+    return {place_id: icon_key if custom else None for place_id, icon_key, custom in bookmarks}
 
 
 def local_search_results(actor, places):
-    selected = personal_bookmark_icons(actor, [place.pk for place in places])
-    icons = get_pin_icons() if selected else {}
+    selected = personal_bookmarks_by_place(actor, [place.pk for place in places])
+    icons = get_pin_icons() if any(selected.values()) else {}
     results = []
     for place in places:
         result = place_data(place)
+        result["is_saved_by_viewer"] = place.pk in selected
         if icon := icons.get(selected.get(place.pk)):
             result["personal_bookmark_icon"] = icon
         results.append(result)

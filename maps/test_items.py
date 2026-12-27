@@ -260,11 +260,13 @@ class ItemAPITests(TestCase):
         Connection.objects.create(action_by=self.owner.entity, involved_entity=self.friend.entity, status=True, type="single")
         personal = self.call_api("get", f"/places/{place.pk}/", actor=self.owner).data
         self.assertEqual(personal["personal_bookmark_icon"]["key"], "star")
+        self.assertTrue(personal["is_saved_by_viewer"])
         self.assertIsNone(personal["connection_bookmarks"])
         connection = self.call_api("get", f"/places/{place.pk}/", actor=self.friend).data
         self.assertIsNone(connection["personal_bookmark_icon"])
         self.assertIsNone(connection["realm_bookmark_icon"])
         self.assertEqual(connection["connection_bookmarks"]["count"], 1)
+        self.assertFalse(connection["is_saved_by_viewer"])
 
         realm = self.add_item(self.community.entity, place=place, icon_key="park", audience="members",
                               priority="high", use_custom_place_icon=True)
@@ -274,6 +276,7 @@ class ItemAPITests(TestCase):
         self.assertEqual(viewer["realm_bookmarks"]["people"][0]["entity_id"], str(self.community.entity_id))
         self.assertEqual(viewer["realm_bookmarks"]["people"][0]["realm_type"], "community")
         self.assertIsNone(viewer["personal_bookmark_icon"])
+        self.assertFalse(viewer["is_saved_by_viewer"])
         self.assertIsNone(self.call_api("get", f"/places/{place.pk}/", actor=self.friend).data["realm_bookmarks"])
         owner_view = self.call_api("get", f"/places/{place.pk}/", actor=self.owner).data
         self.assertEqual(owner_view["personal_bookmark_icon"]["key"], "star")
@@ -283,6 +286,7 @@ class ItemAPITests(TestCase):
         self.assertEqual(len(both["items"]), 1)
         self.assertEqual(both["items"][0]["source"]["entity_id"], str(self.owner.entity_id))
         self.assertEqual(both["places"][0]["realm_bookmarks"]["people"][0]["realm_type"], "community")
+        self.assertTrue(both["places"][0]["is_saved_by_viewer"])
         sources = self.call_api("get", f"/places/{place.pk}/bookmarks/", actor=self.member, query={"source": "realms"})
         self.assertEqual(sources.data["count"], 1)
         realm.audience = "private"
@@ -304,7 +308,24 @@ class ItemAPITests(TestCase):
         updated = self.call_api("patch", f"/items/{created.data['id']}/", actor=self.owner,
                                 data={"use_custom_place_icon": False})
         self.assertEqual(updated.status_code, 200)
-        self.assertIsNone(self.call_api("get", f"/places/{place.pk}/", actor=self.owner).data["personal_bookmark_icon"])
+        details = self.call_api("get", f"/places/{place.pk}/", actor=self.owner).data
+        self.assertIsNone(details["personal_bookmark_icon"])
+        self.assertTrue(details["is_saved_by_viewer"])
+
+    def test_scoped_place_saved_badge_tracks_the_viewers_own_bookmark(self):
+        place = Place.objects.create(provider="geoapify", external_id="shared-saved-badge", **_PLACE)
+        self.add_item(self.community.entity, place=place, audience="members")
+        self.assertFalse(self.viewport(self.member, handle=self.community.slug).data["places"][0]["is_saved_by_viewer"])
+        own = self.add_item(self.member.entity, place=place)
+        scoped = self.viewport(self.member, handle=self.community.slug).data["places"][0]
+        self.assertIsNone(scoped["personal_bookmark_icon"])
+        self.assertTrue(scoped["is_saved_by_viewer"])
+        with patch("maps.places.get_maps_service") as provider:
+            provider.return_value.search_places.return_value = {"places": [], "attribution": None}
+            result = self.call_api("get", "/places", actor=self.member, query={"q": place.name}).data["places"][0]
+            self.assertTrue(result["is_saved_by_viewer"])
+        own.delete()
+        self.assertFalse(self.viewport(self.member, handle=self.community.slug).data["places"][0]["is_saved_by_viewer"])
 
     def test_place_counts_only_visible_connections_bookmarks_without_collapsing_the_count(self):
         place = Place.objects.create(provider="geoapify", external_id="shared", **_PLACE)
@@ -523,6 +544,7 @@ class ItemAPITests(TestCase):
         self.assertEqual(own_map.status_code, 200, own_map.data)
         self.assertEqual(len(own_map.data["items"]), 2)
         self.assertEqual(own_map.data["places"][0]["personal_bookmark_icon"]["key"], "star")
+        self.assertTrue(own_map.data["places"][0]["is_saved_by_viewer"])
         self.assertIsNone(own_map.data["places"][0]["realm_bookmarks"])
         path = f"/items/{bookmark.data['id']}/"
         self.assertEqual(self.call_api("get", path, actor=self.owner).status_code, 404)
@@ -539,6 +561,7 @@ class ItemAPITests(TestCase):
         self.assertEqual(attributed["connection_bookmarks"]["people"][0]["entity_id"], str(self.page.entity_id))
         self.assertIsNone(attributed["personal_bookmark_icon"])
         self.assertIsNone(attributed["realm_bookmark_icon"])
+        self.assertFalse(attributed["is_saved_by_viewer"])
         self.assertEqual(self.call_api("patch", path, **as_page, data={"icon_key": "pin"}).status_code, 200)
         self.assertEqual(self.call_api("delete", path, **as_page).status_code, 204)
         membership.delete()

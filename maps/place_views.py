@@ -18,7 +18,7 @@ from .item_viewport import MAX_VIEWPORT_ITEMS, items_in_viewport
 from .models import Item, Place
 from .place_display import visible_place_types
 from .pin_icons import get_pin_icons
-from .places import personal_bookmark_icons, place_data, post_map_info, resolve_place
+from .places import personal_bookmarks_by_place, place_data, post_map_info, resolve_place
 from .serializers import PlaceSelectionSerializer
 
 
@@ -84,14 +84,15 @@ def places_with_bookmarks(access, places, owner):
     for item in realm_rows:
         if item.use_custom_place_icon:
             realm_icons.setdefault(item.place_id, item.icon_key)
-    personal_icons = personal_bookmark_icons(access.actor, ids)
-    icons = get_pin_icons() if personal_icons or realm_icons else {}
+    personal = personal_bookmarks_by_place(access.actor, ids)
+    icons = get_pin_icons() if realm_icons or any(personal.values()) else {}
     return [
         {
             **place_data(place),
             "connection_bookmarks": connections.get(place.pk),
             "realm_bookmarks": realms.get(place.pk),
-            "personal_bookmark_icon": icons.get(personal_icons.get(place.pk)),
+            "is_saved_by_viewer": place.pk in personal,
+            "personal_bookmark_icon": icons.get(personal.get(place.pk)),
             "realm_bookmark_icon": icons.get(realm_icons.get(place.pk)),
         }
         for place in places
