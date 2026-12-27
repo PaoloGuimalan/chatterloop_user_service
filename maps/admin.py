@@ -13,7 +13,8 @@ class ThemeAdmin(admin.ModelAdmin):
 
 @admin.register(Place)
 class PlaceAdmin(admin.ModelAdmin):
-    list_display = ("name", "provider", "is_verified", "owner")
+    list_display = ("name", "type", "provider", "is_verified", "owner")
+    list_filter = ("type", "is_verified")
     search_fields = ("name", "address", "external_id")
     readonly_fields = ("provider", "external_id", "is_verified", "owner")
 
@@ -22,7 +23,7 @@ class PlaceAdmin(admin.ModelAdmin):
 
     @transaction.atomic
     def save_model(self, request, obj, form, change):
-        changed = {"name", "address", "latitude", "longitude"}.intersection(form.changed_data)
+        changed = {"name", "type", "address", "latitude", "longitude"}.intersection(form.changed_data)
         if not changed:
             return
         obj.save(update_fields=changed)

@@ -1,5 +1,6 @@
 from django.db import transaction
-from django.db.models import Case, CharField, Exists, F, OuterRef, When
+from django.db.models import Case, CharField, Count, F, When, Window
+from django.db.models.functions import RowNumber
 from django.shortcuts import get_object_or_404
 from rest_framework import serializers, status
 from rest_framework.response import Response
@@ -12,8 +13,10 @@ from newsfeed.services.post_kinds import live_kinds_filter
 from newsfeed.services.post_visibility import visible_posts_filter
 
 from .item_views import ItemAPIView, ItemPagination
+from .item_serializers import item_source
 from .item_viewport import MAX_VIEWPORT_ITEMS, items_in_viewport
-from .models import Place
+from .models import Item, Place
+from .place_display import visible_place_types
 from .places import place_data, post_map_info, resolve_place
 from .serializers import PlaceSelectionSerializer
 
@@ -28,25 +31,63 @@ def public_map_posts(blocked_ids):
     ).exclude(entity_id__in=blocked_ids)
 
 
-def content_in_viewport(blocked_ids, bounds, bookmarked_place_ids):
-    if not bounds["include_other_items"]:
-        return {"places": [], "content_pins": [], "content_truncated": False}
-    posts = public_map_posts(blocked_ids)
-    places = items_in_viewport(Place.objects.exclude(pk__in=bookmarked_place_ids), bounds).filter(
-        Exists(posts.filter(map_place_id=OuterRef("pk"))),
-    ).order_by("pk")
-    places = list(places[:MAX_VIEWPORT_ITEMS + 1])
-    pins = items_in_viewport(posts.filter(map_latitude__isnull=False).alias(
-        latitude=F("map_latitude"), longitude=F("map_longitude"),
-    ), bounds).order_by("-date_posted", "-pk").values(
-        "post_id", "on_feed", latitude=F("map_latitude"), longitude=F("map_longitude"),
-        moment_author_id=Case(When(on_feed=PostKind.MOMENT, is_anonymous=False, then=F("entity_id")), output_field=CharField()),
+def visible_connection_bookmarks(access, place_ids):
+    return (
+        access.visible_items()
+        .filter(place_id__in=place_ids, entity__type="user", audience=Item.Audience.CONNECTIONS)
+        .exclude(entity_id=access.actor.pk)
     )
-    pins = list(pins[:MAX_VIEWPORT_ITEMS + 1])
+
+
+def connection_bookmarks(access, place_ids):
+    if not place_ids:
+        return {}
+    bookmarks = (
+        visible_connection_bookmarks(access, place_ids)
+        .annotate(
+            place_bookmark_count=Window(Count("pk"), partition_by=F("place_id")),
+            place_bookmark_row=Window(
+                RowNumber(), partition_by=F("place_id"), order_by=(F("created_at").desc(), F("pk").asc()),
+            ),
+        )
+        .filter(place_bookmark_row__lte=3)
+        .order_by("place_id", "place_bookmark_row")
+    )
+    summaries = {}
+    for bookmark in bookmarks:
+        summary = summaries.setdefault(bookmark.place_id, {"count": bookmark.place_bookmark_count, "people": []})
+        summary["people"].append(item_source(bookmark.entity))
+    return summaries
+
+
+def content_in_viewport(access, bounds, items, *, include_catalog):
+    bookmarked_places = {
+        item.place_id: item.place for item in items if item.place_id and item.entity.type == "user"
+    }
+    catalog = []
+    if include_catalog:
+        allowed = visible_place_types(bounds["zoom"])
+        public_places = Place.objects.filter(type__in=allowed).exclude(pk__in=bookmarked_places)
+        catalog = list(items_in_viewport(public_places, bounds).order_by("pk")[:MAX_VIEWPORT_ITEMS + 1])
+
+    places = [*bookmarked_places.values(), *catalog[:MAX_VIEWPORT_ITEMS]]
+    bookmarks = connection_bookmarks(access, [place.pk for place in places])
+    pins = []
+    if include_catalog and bounds["include_other_items"]:
+        posts = public_map_posts(access.blocked)
+        pins = list(items_in_viewport(posts.filter(map_latitude__isnull=False).alias(
+            latitude=F("map_latitude"), longitude=F("map_longitude"),
+        ), bounds).order_by("-date_posted", "-pk").values(
+            "post_id", "on_feed", latitude=F("map_latitude"), longitude=F("map_longitude"),
+            moment_author_id=Case(When(on_feed=PostKind.MOMENT, is_anonymous=False, then=F("entity_id")), output_field=CharField()),
+        )[:MAX_VIEWPORT_ITEMS + 1])
     return {
-        "places": [place_data(place) for place in places[:MAX_VIEWPORT_ITEMS]],
+        "places": [
+            {**place_data(place), "connection_bookmarks": bookmarks.get(place.pk)}
+            for place in places
+        ],
         "content_pins": pins[:MAX_VIEWPORT_ITEMS],
-        "content_truncated": len(places) > MAX_VIEWPORT_ITEMS or len(pins) > MAX_VIEWPORT_ITEMS,
+        "content_truncated": len(catalog) > MAX_VIEWPORT_ITEMS or len(pins) > MAX_VIEWPORT_ITEMS,
     }
 
 
@@ -55,7 +96,36 @@ class PlaceDetailView(ItemAPIView):
         access = self.get_access(request)
         place = get_object_or_404(Place, pk=place_id)
         count = public_map_posts(access.blocked).filter(map_place=place).count()
-        return Response({**place_data(place), "post_count": count})
+        bookmarks = connection_bookmarks(access, [place.pk])
+        return Response({**place_data(place), "post_count": count, "connection_bookmarks": bookmarks.get(place.pk)})
+
+
+class PlaceConnectionBookmarksView(ItemAPIView):
+    def get(self, request, place_id):
+        access = self.get_access(request)
+        get_object_or_404(Place.objects.only("pk"), pk=place_id)
+        bookmarks = visible_connection_bookmarks(access, [place_id]).order_by("-created_at", "pk")
+        paginator = ItemPagination()
+        page = paginator.paginate_queryset(bookmarks, request, view=self)
+        return paginator.get_paginated_response([item_source(bookmark.entity) for bookmark in page])
+
+
+class RouteDestinationSerializer(serializers.Serializer):
+    place_token = serializers.CharField(max_length=4096)
+
+    def validate(self, attrs):
+        if extra := set(self.initial_data) - {"place_token"}:
+            raise serializers.ValidationError({key: "This field cannot be set." for key in extra})
+        return attrs
+
+
+class RouteDestinationView(ItemAPIView):
+    def post(self, request):
+        self.get_access(request)
+        serializer = RouteDestinationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        place = resolve_place(place_token=serializer.validated_data["place_token"])
+        return Response(place_data(place))
 
 
 class PlacePostsView(ItemAPIView):

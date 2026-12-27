@@ -15,6 +15,7 @@ def place_data(place):
     return {
         "place_id": str(place.pk), "name": place.name, "address": place.address,
         "latitude": place.latitude, "longitude": place.longitude, "is_verified": place.is_verified,
+        "type": place.type,
         "owner_id": str(place.owner_id) if place.owner_id else None,
     }
 
@@ -50,6 +51,8 @@ def search_places(query, limit):
         if len(places) >= limit:
             break
         public_fields = {field: row[field] for field in ("name", "address", "latitude", "longitude")}
+        result_type = row.get("type")
+        public_fields["type"] = result_type if result_type in Place.Type.values else Place.Type.UNKNOWN
         if provider and external_id:
             if (provider, external_id) in seen:
                 continue

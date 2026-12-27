@@ -172,6 +172,7 @@ class GeoapifyService:
                     "address": address[:500],
                     "latitude": _coordinate(item["lat"], 90),
                     "longitude": _coordinate(item["lon"], 180),
+                    "type": item.get("result_type"),
                 }
                 external_id = item.get("place_id")
                 if isinstance(external_id, str) and external_id.strip() and len(external_id.strip()) <= 255:

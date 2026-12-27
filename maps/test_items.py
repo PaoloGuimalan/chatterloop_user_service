@@ -157,7 +157,9 @@ class ItemAPITests(TestCase):
         self.assertEqual(self.viewport(self.outsider, zoom=2).data["places"], [])
         viewport = self.viewport(self.outsider).data
         self.assertEqual([row["place_id"] for row in viewport["places"]], [str(place.pk)])
-        self.assertEqual(self.viewport(self.friend).data["places"], [])
+        friend_view = self.viewport(self.friend).data
+        self.assertEqual([row["place_id"] for row in friend_view["places"]], [str(place.pk)])
+        self.assertEqual(friend_view["places"][0]["connection_bookmarks"]["count"], 1)
         self.assertEqual([row["name"] for row in self.viewport(self.friend).data["items"]], ["My walk"])
         posts_url = f"/places/{place.pk}/posts/"
         response = self.call_api("get", posts_url, actor=self.outsider)
@@ -165,8 +167,129 @@ class ItemAPITests(TestCase):
         self.assertEqual({row["post_id"] for row in response.data["results"]}, {post.pk, moment.pk})
         self.assertTrue(all(row["map_info"]["place_id"] == str(place.pk) for row in response.data["results"]))
         Block.objects.create(blocker=self.owner.entity, blocked=self.outsider.entity)
-        self.assertEqual(self.viewport(self.outsider).data["places"], [])
+        blocked_view = self.viewport(self.outsider).data
+        self.assertEqual([row["place_id"] for row in blocked_view["places"]], [str(place.pk)])
+        self.assertIsNone(blocked_view["places"][0]["connection_bookmarks"])
         self.assertEqual(self.call_api("get", posts_url, actor=self.outsider).data["count"], 0)
+
+    def test_starting_a_route_registers_only_a_signed_search_destination(self):
+        candidate = {**_PLACE, "address": "Manila", "provider": "geoapify", "external_id": "route-id", "type": "amenity"}
+        with patch("maps.places.get_maps_service") as provider:
+            provider.return_value.search_places.return_value = {"places": [candidate], "attribution": "Geoapify"}
+            token = self.call_api("get", "/places", actor=self.owner, query={"q": "Trail"}).data["places"][0]["place_token"]
+        url = "/places/destination/"
+        self.assertFalse(Place.objects.exists())
+        self.assertEqual(self.call_api("post", url, actor=self.owner, data={
+            "latitude": 14.59, "longitude": 120.98,
+        }).status_code, 400)
+        self.assertEqual(self.call_api("post", url, actor=self.owner, data={"place_token": token + "bad"}).status_code, 400)
+        first = self.call_api("post", url, actor=self.owner, data={"place_token": token})
+        second = self.call_api("post", url, actor=self.friend, data={"place_token": token})
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(first.data, second.data)
+        self.assertEqual(Place.objects.count(), 1)
+        self.assertFalse(Item.objects.exists())
+        self.assertFalse(first.data["is_verified"])
+        self.assertIsNone(first.data["owner_id"])
+        self.assertEqual(first.data["type"], "amenity")
+        self.assertEqual(Place.objects.get().type, "amenity")
+        self.assertEqual([row["place_id"] for row in self.viewport(self.outsider).data["places"]], [first.data["place_id"]])
+        self.assertEqual(self.viewport(self.outsider, zoom=11).data["places"], [])
+        self.assertEqual(self.viewport(self.outsider, east=120.975).data["places"], [])
+
+    def test_catalog_uses_live_type_zoom_ranges_and_street_is_disabled_by_default(self):
+        country = Place.objects.create(provider="geoapify", external_id="country", type="country", **_PLACE)
+        city = Place.objects.create(provider="geoapify", external_id="city", type="city", **_PLACE)
+        street = Place.objects.create(provider="geoapify", external_id="street", type="street", **_PLACE)
+        building = Place.objects.create(provider="geoapify", external_id="building", type="building", **_PLACE)
+        worldwide = {"west": -180, "east": 180, "south": -80, "north": 80}
+
+        def ids(zoom, **query):
+            return {row["place_id"] for row in self.viewport(self.outsider, zoom=zoom, **query).data["places"]}
+
+        self.assertEqual(ids(4, **worldwide), {str(country.pk)})
+        self.assertEqual(ids(12), {str(city.pk)})
+        self.assertEqual(ids(16), {str(building.pk)})
+        row = Variable.objects.get(pk="map_place_types")
+        self.assertIs(row.value["street"]["is_active"], False)
+        row.value["street"] = {"is_active": True, "min_zoom": 16, "max_zoom": 18}
+        row.full_clean()
+        row.save(update_fields=["value"])
+        self.assertEqual(ids(16), {str(building.pk), str(street.pk)})
+        self.assertEqual(ids(18), {str(building.pk), str(street.pk)})
+        self.assertEqual(ids(18.01), {str(building.pk)})
+        self.assertEqual(ids(17, east=120.975), set())
+
+    def test_disabled_place_bookmark_overrides_are_scoped_to_owner_and_connections(self):
+        place = Place.objects.create(provider="geoapify", external_id="street", type="street", **_PLACE)
+        bookmark = self.add_item(self.owner.entity, place=place, audience="connections")
+        Connection.objects.create(
+            action_by=self.owner.entity, involved_entity=self.friend.entity, status=True, type="single",
+        )
+        key = str(place.pk)
+
+        def shown(actor, zoom, **query):
+            return {row["place_id"]: row for row in self.viewport(actor, zoom=zoom, **query).data["places"]}
+
+        owner_place = shown(self.owner, 2, east=120.975)[key]
+        self.assertIsNone(owner_place["connection_bookmarks"])
+        self.assertEqual(shown(self.friend, 2), {})
+        self.assertEqual(shown(self.friend, 17)[key]["connection_bookmarks"]["count"], 1)
+        self.assertEqual(shown(self.outsider, 17), {})
+        bookmark.priority = Item.Priority.MAIN
+        bookmark.save(update_fields=["priority"])
+        self.assertIn(key, shown(self.friend, 2))
+        self.assertEqual(shown(self.friend, 2, east=120.975), {})
+        self.assertEqual(self.viewport(self.friend, zoom=2).data["items"][0]["priority"], "high")
+        detail = self.call_api("get", f"/places/{place.pk}/", actor=self.outsider)
+        self.assertEqual((detail.status_code, detail.data["type"]), (200, "street"))
+        bookmark.delete()
+        self.assertEqual(shown(self.owner, 17), {})
+        self.assertEqual(shown(self.friend, 17), {})
+
+    def test_place_counts_only_visible_connections_bookmarks_without_collapsing_the_count(self):
+        place = Place.objects.create(provider="geoapify", external_id="shared", **_PLACE)
+        connections = [self.owner, self.admin, self.member, self.friend, self.person("blocked-friend")]
+        for person in connections:
+            Connection.objects.create(
+                action_by=person.entity, involved_entity=self.outsider.entity, status=True, type="single",
+            )
+            self.add_item(person.entity, place=place, audience="connections")
+        Block.objects.create(blocker=connections[-1].entity, blocked=self.outsider.entity)
+        private = self.person("private-friend")
+        Connection.objects.create(
+            action_by=private.entity, involved_entity=self.outsider.entity, status=True, type="single",
+        )
+        self.add_item(private.entity, place=place)
+        self.add_item(self.outsider.entity, place=place, audience="connections")
+        self.add_item(self.person("unrelated").entity, place=place, audience="connections")
+        result = self.viewport(self.outsider).data["places"][0]
+        summary = result["connection_bookmarks"]
+        self.assertEqual(summary["count"], 4)
+        self.assertEqual(len(summary["people"]), 3)
+        self.assertLessEqual({person["entity_id"] for person in summary["people"]},
+                             {str(person.entity_id) for person in connections[:-1]})
+        detail = self.call_api("get", f"/places/{place.pk}/", actor=self.outsider)
+        self.assertEqual(summary, detail.data["connection_bookmarks"])
+        url = f"/places/{place.pk}/bookmarks/"
+        first = self.call_api("get", url, actor=self.outsider, query={"page_size": 2})
+        second = self.call_api("get", url, actor=self.outsider, query={"page_size": 2, "page": 2})
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        self.assertEqual(first["Cache-Control"], "private, no-store")
+        self.assertEqual((first.data["count"], second.data["count"]), (4, 4))
+        self.assertIsNotNone(first.data["next"])
+        self.assertIsNone(second.data["next"])
+        people = first.data["results"] + second.data["results"]
+        self.assertEqual(people[:3], summary["people"])
+        self.assertEqual({person["entity_id"] for person in people},
+                         {str(person.entity_id) for person in connections[:-1]})
+        self.assertEqual(self.call_api("get", f"/places/{uuid4()}/bookmarks/", actor=self.outsider).status_code, 404)
+        self.assertIn(self.call_api("get", url).status_code, (401, 403))
+
+        Item.objects.filter(entity=self.owner.entity, place=place).update(audience=Item.Audience.PRIVATE)
+        refreshed = self.call_api("get", url, actor=self.outsider).data
+        self.assertEqual(refreshed["count"], 3)
+        self.assertNotIn(str(self.owner.entity_id), [person["entity_id"] for person in refreshed["results"]])
 
     def test_manual_post_location_uses_coordinates_without_creating_place(self):
         post = Post.objects.create(entity=self.owner.entity, file_type="text", content_type="text")

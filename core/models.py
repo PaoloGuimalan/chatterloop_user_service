@@ -61,6 +61,7 @@ class Variable(models.Model):
                               reserved across web and native clients
       features        {feature: {enable: bool}} - runtime feature rollout
       map_pin_icons   {icons: [...]} - Map Item artwork and picker availability
+      map_place_types  {type: {is_active, min_zoom, max_zoom}} - shared Place visibility
     """
 
     key = models.CharField(max_length=100, primary_key=True)
@@ -79,6 +80,14 @@ class Variable(models.Model):
 
             try:
                 parse_pin_icons(self.value)
+            except ValueError as error:
+                raise ValidationError({"value": str(error)}) from error
+        if self.key == "map_place_types":
+            from django.core.exceptions import ValidationError
+            from maps.place_display import parse_place_display
+
+            try:
+                parse_place_display(self.value)
             except ValueError as error:
                 raise ValidationError({"value": str(error)}) from error
         if self.key == "reserved_profile_paths":

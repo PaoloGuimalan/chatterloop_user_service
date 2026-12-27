@@ -58,9 +58,23 @@ class Service(models.Model):
 
 
 class Place(models.Model):
+    class Type(models.TextChoices):
+        AMENITY = "amenity", "Establishment / POI"
+        BUILDING = "building", "Building"
+        STREET = "street", "Street"
+        SUBURB = "suburb", "Suburb"
+        DISTRICT = "district", "District"
+        POSTCODE = "postcode", "Postcode"
+        CITY = "city", "City"
+        COUNTY = "county", "County"
+        STATE = "state", "State / province"
+        COUNTRY = "country", "Country"
+        UNKNOWN = "unknown", "Unknown"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     provider = models.SlugField(max_length=64)
     external_id = models.CharField(max_length=255)
+    type = models.CharField(max_length=16, choices=Type.choices, default=Type.UNKNOWN)
     name = models.CharField(max_length=250)
     address = models.CharField(max_length=500, blank=True, default="")
     latitude = models.FloatField()
@@ -70,7 +84,10 @@ class Place(models.Model):
 
     class Meta:
         db_table = "map_place"
-        indexes = [models.Index(fields=("latitude", "longitude"), name="map_place_coordinates_idx")]
+        indexes = [
+            models.Index(fields=("latitude", "longitude"), name="map_place_coordinates_idx"),
+            models.Index(fields=("type", "latitude", "longitude"), name="map_place_type_coords_idx"),
+        ]
         constraints = [
             models.UniqueConstraint(fields=("provider", "external_id"), name="map_place_provider_id_unique"),
             models.CheckConstraint(condition=models.Q(latitude__range=(-90, 90)), name="map_place_valid_latitude"),

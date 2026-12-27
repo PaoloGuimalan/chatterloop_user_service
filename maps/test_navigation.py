@@ -67,6 +67,7 @@ class MapsNavigationTests(TestCase):
             "lat": 14.535,
             "lon": 120.982,
             "place_id": "provider-only-id",
+            "result_type": "amenity",
         }], "query": {"apiKey": "test-provider-key"}})
 
         response = self.client.get("/places", {"q": " Mall ", "limit": 3})
@@ -74,7 +75,7 @@ class MapsNavigationTests(TestCase):
         self.assertEqual(response.status_code, 200)
         result, = response.json()["places"]
         self.assertTrue(result.pop("place_token"))
-        self.assertEqual(result, {"name": "Mall", "address": "Mall, Pasay", **_DESTINATION})
+        self.assertEqual(result, {"name": "Mall", "address": "Mall, Pasay", "type": "amenity", **_DESTINATION})
         self.assertFalse(Place.objects.exists())
         self.assertEqual(self.get.call_args.kwargs["params"]["text"], "Mall")
         self.assertEqual(self.get.call_args.kwargs["params"]["limit"], 3)
@@ -93,6 +94,7 @@ class MapsNavigationTests(TestCase):
         self.assertNotIn("place_token", saved)
         self.assertNotIn("place_token", other)
         self.assertEqual(other["name"], "Other mall")
+        self.assertEqual(other["type"], "unknown")
 
     def test_search_can_return_no_places(self):
         self.set_response({"results": []})
