@@ -22,11 +22,11 @@ def place_data(place):
 
 
 def personal_bookmark_icons(actor, place_ids):
-    if actor is None or getattr(actor, "type", None) != "user" or not place_ids:
+    if actor is None or not place_ids:
         return {}
     return dict(Item.objects.filter(
         entity=actor, place_id__in=place_ids, use_custom_place_icon=True,
-    ).values_list("place_id", "icon_key"))
+    ).exclude(entity__realms__type="community").values_list("place_id", "icon_key"))
 
 
 def local_search_results(actor, places):

@@ -89,7 +89,7 @@ class ItemSourcesView(ItemAPIView):
             }
             for member in page
         ])
-        response.data["personal"] = {**item_source(access.actor), "can_create": access.actor.type == "user"}
+        response.data["personal"] = {**item_source(access.actor), "can_create": access.can_save_to_active_map()}
         response.data["min_zoom"] = MIN_ZOOM
         response.data["viewport_limit"] = MAX_VIEWPORT_ITEMS
         return response
@@ -108,7 +108,7 @@ class ItemViewportView(ItemAPIView):
         bounds = viewport.validated_data
         items = access.visible_items().filter(entity=owner) if owner else access.feed()
         main_priority = Q(entity=access.actor, entity__type="user", priority=Item.Priority.MAIN)
-        always_visible = Q(entity=access.actor, entity__type="user") | Q(
+        always_visible = Q(entity=access.actor) | Q(
             priority__in=(Item.Priority.MAIN, Item.Priority.HIGH),
         )
         regular = items.exclude(main_priority)
@@ -143,7 +143,7 @@ class ItemListView(ItemAPIView):
         if owner:
             items = items.filter(entity=owner)
         elif filters.get("scope") == "shared":
-            items = items.filter(entity__type="user", audience=Item.Audience.CONNECTIONS).exclude(entity=access.actor)
+            items = items.filter(audience=Item.Audience.CONNECTIONS).exclude(entity=access.actor)
         else:
             items = items.filter(entity=access.actor)
         if search := filters.get("q"):

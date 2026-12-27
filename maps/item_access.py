@@ -10,15 +10,16 @@ from community.models import Member, Realm
 from community.role_policy import require_realm_actor, role_management_actor
 from entity.models import Connection, Entity, EntityPermission, PermissionCatalogEntry, RolePermission
 from entity.permissions import Permission
+from entity.services.acting import can_act_as_entity
 from entity.services.blocking import get_blocked_account_ids
 from entity.services.permission_resolver import has_active_permission
+from entity.utils import entity_side_is_visible
 
 from .models import Item
 
 
 _MANAGERS = ("owner", "admin")
-_MAP_REALM_TYPES = ("community",)
-_SOURCE_RELATIONS = ("users", "realms")
+_SOURCE_RELATIONS = ("users", "realms", "bots")
 _CREATE = Permission.REALM_MAP_ITEM_CREATE
 
 
@@ -26,57 +27,61 @@ class ItemAccess:
     def __init__(self, actor):
         self.actor = actor
         self.blocked = get_blocked_account_ids(actor)
-        self.realms = active_realms(
-            Realm.objects.filter(type__in=_MAP_REALM_TYPES).exclude(entity_id__in=self.blocked)
-        )
+        self.realms = active_realms(Realm.objects.exclude(entity_id__in=self.blocked))
+
+    def can_save_to_active_map(self):
+        return self.actor.type != "realm" or self.realms.filter(entity=self.actor).exclude(type="community").exists()
 
     def memberships(self):
         return Member.objects.filter(
-            entity=self.actor, realm__in=self.realms, role__realm_id=F("realm_id"),
+            entity=self.actor, realm__in=self.realms, realm__type="community", role__realm_id=F("realm_id"),
+        )
+
+    def accepted_connections_to(self, entity_id):
+        return Connection.objects.filter(
+            Q(action_by=self.actor, involved_entity_id=entity_id)
+            | Q(involved_entity=self.actor, action_by_id=entity_id),
+            status=True,
         )
 
     def visible_items(self):
         memberships = self.memberships().filter(realm__entity_id=OuterRef("entity_id"))
         managers = memberships.filter(role__is_default=True, role__code__in=_MANAGERS)
-        connections = Connection.objects.filter(
-            Q(action_by=self.actor, involved_entity_id=OuterRef("entity_id"))
-            | Q(involved_entity=self.actor, action_by_id=OuterRef("entity_id")),
-            status=True,
+        connections = self.accepted_connections_to(OuterRef("entity_id"))
+        community = Q(entity__realms__type="community")
+        personal = Q(entity_id=self.actor.pk) & ~community & (
+            ~Q(entity__type="realm") | Q(entity__realms__in=self.realms)
         )
-        personal = Q(entity__type="user", entity_id=self.actor.pk)
-        shared = Q(
-            entity__type="user", entity__users__is_active=True, entity__users__is_verified=True,
-            audience=Item.Audience.CONNECTIONS, accepted_connection=True,
-        )
-        realm = Q(entity__type="realm", entity__realms__in=self.realms) & (
-            (Q(entity_id=self.actor.pk) & ~Q(entity__realms__type="community"))
-            | Q(realm_manager=True)
-            | Q(audience=Item.Audience.MEMBERS, realm_member=True)
+        shared = Q(audience=Item.Audience.CONNECTIONS, accepted_connection=True) & ~community & entity_side_is_visible("entity")
+        community_items = community & Q(entity__realms__in=self.realms) & (
+            Q(realm_manager=True) | Q(audience=Item.Audience.MEMBERS, realm_member=True)
         )
         return (
             Item.objects.exclude(entity_id__in=self.blocked)
             .alias(accepted_connection=Exists(connections), realm_member=Exists(memberships))
             .annotate(realm_manager=Exists(managers))
-            .filter(personal | shared | realm)
-            .select_related("entity__users", "entity__realms", "place")
+            .filter(personal | shared | community_items)
+            .select_related("entity__users", "entity__realms", "entity__bots", "place")
         )
 
     def feed(self):
         return self.visible_items().filter(
             Q(entity_id=self.actor.pk)
-            | Q(entity__type="user", audience=Item.Audience.CONNECTIONS)
+            | Q(audience=Item.Audience.CONNECTIONS)
             | Q(entity__type="realm", audience=Item.Audience.MEMBERS),
         )
 
     def source(self, *, entity_id=None, handle=None):
         """Resolve a profile route and authorize opening its map, even if empty."""
         entities = Entity.objects.select_related(*_SOURCE_RELATIONS).filter(
-            Q(type="user") | Q(type="realm", realms__in=self.realms),
+            Q(type="user") | Q(realms__in=self.realms) | Q(bots__is_active=True),
         )
         if handle is not None:
             owner = entities.filter(type="user", users__username=handle).first()
             if owner is None:
                 owner = entities.filter(Q(realms__slug=handle) | Q(realms__realm_id=handle), type="realm").first()
+            if owner is None:
+                owner = entities.filter(pk=handle, type="bot").first()
         else:
             owner = entities.filter(pk=entity_id).first()
         if owner is None or owner.pk in self.blocked:
@@ -86,9 +91,11 @@ class ItemAccess:
             if account is None or not account.is_active or (owner.pk != str(self.actor.pk) and not account.is_verified):
                 raise Http404
             return owner
-        realm = owner.realms
-        own_realm = owner.pk == str(self.actor.pk) and realm.type != "community"
-        if not own_realm and not self.memberships().filter(realm_id=realm.pk).exists():
+        realm = getattr(owner, "realms", None)
+        if realm is not None and realm.type == "community":
+            if not self.memberships().filter(realm_id=realm.pk).exists():
+                raise Http404
+        elif str(owner.pk) != str(self.actor.pk) and not self.accepted_connections_to(owner.pk).exists():
             raise Http404
         return owner
 
@@ -124,12 +131,17 @@ class ItemAccess:
 
 
 def authorize_write(request, actor, owner, audience, *, creating):
-    if owner.type == "user" and str(owner.pk) == str(actor.pk):
-        if audience not in (Item.Audience.PRIVATE, Item.Audience.CONNECTIONS):
-            raise ValidationError({"audience": "Personal places support Only me or Connections."})
-        return
-
     realm = getattr(owner, "realms", None)
+    if str(owner.pk) == str(actor.pk) and (realm is None or realm.type != "community"):
+        if owner.type == "realm":
+            if realm is None:
+                raise PermissionDenied("You cannot save to this map.")
+            lock_realm_mutation(realm, actor)
+            if not can_act_as_entity(request.user, actor):
+                raise PermissionDenied("You cannot save to this map.")
+        if audience not in (Item.Audience.PRIVATE, Item.Audience.CONNECTIONS):
+            raise ValidationError({"audience": "Active entity places support Private or Connections."})
+        return
     if realm is None or realm.type != "community":
         raise PermissionDenied("You cannot save to this map.")
     realm = lock_realm_mutation(realm, actor)

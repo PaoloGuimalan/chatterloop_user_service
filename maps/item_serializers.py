@@ -43,7 +43,7 @@ def item_source(entity, *, realm=None):
 
 def validate_priority_for_owner(owner, priority):
     if owner.type != "user" and priority == Item.Priority.MAIN:
-        raise serializers.ValidationError({"priority": "High is the highest priority for community pins."})
+        raise serializers.ValidationError({"priority": "High is the highest priority for realm pins."})
 
 
 class ItemReadSerializer(serializers.ModelSerializer):
@@ -81,9 +81,9 @@ class ItemReadSerializer(serializers.ModelSerializer):
         return item.priority
 
     def get_can_edit(self, item):
-        if item.entity.type == "user":
-            return str(item.entity_id) == str(self.context["actor"].pk)
-        return item.entity.realms.type == "community" and item.realm_manager
+        if item.entity.type == "realm" and item.entity.realms.type == "community":
+            return item.realm_manager
+        return str(item.entity_id) == str(self.context["actor"].pk)
 
 
 class ItemWriteSerializer(PlaceSelectionSerializer):
@@ -129,10 +129,8 @@ class ItemWriteSerializer(PlaceSelectionSerializer):
                 raise serializers.ValidationError({"place_id": "A linked bookmark uses the place's coordinates."})
         linked = bool(attrs.get("place_id", getattr(self.instance, "place_id", None)) or "place_token" in attrs)
         if linked:
-            if "use_custom_place_icon" not in attrs and (
-                self.instance is None or ("icon_key" in attrs and attrs["icon_key"] != self.instance.icon_key)
-            ):
-                attrs["use_custom_place_icon"] = attrs.get("icon_key", DEFAULT_ICON["key"]) != DEFAULT_ICON["key"]
+            if "use_custom_place_icon" not in attrs and "icon_key" in attrs:
+                attrs["use_custom_place_icon"] = True
         elif self.instance and self.instance.place_id:
             attrs["use_custom_place_icon"] = False
         else:

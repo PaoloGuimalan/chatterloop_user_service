@@ -13,6 +13,7 @@ from django.urls import resolve
 from django.utils.timezone import now
 from rest_framework.test import APIRequestFactory, force_authenticate
 
+from bot.models import Bot
 from community.models import Member, Realm
 from core.models import Variable
 from entity.models import Block, Connection, Entity, EntityPermission, PermissionCatalogEntry
@@ -271,11 +272,17 @@ class ItemAPITests(TestCase):
         self.assertEqual(viewer["place_id"], str(place.pk))
         self.assertEqual(viewer["realm_bookmark_icon"]["key"], "park")
         self.assertEqual(viewer["realm_bookmarks"]["people"][0]["entity_id"], str(self.community.entity_id))
+        self.assertEqual(viewer["realm_bookmarks"]["people"][0]["realm_type"], "community")
         self.assertIsNone(viewer["personal_bookmark_icon"])
         self.assertIsNone(self.call_api("get", f"/places/{place.pk}/", actor=self.friend).data["realm_bookmarks"])
         owner_view = self.call_api("get", f"/places/{place.pk}/", actor=self.owner).data
         self.assertEqual(owner_view["personal_bookmark_icon"]["key"], "star")
         self.assertEqual(owner_view["realm_bookmark_icon"]["key"], "park")
+        both = self.viewport(self.owner, zoom=2).data
+        self.assertEqual(len(both["places"]), 1)
+        self.assertEqual(len(both["items"]), 1)
+        self.assertEqual(both["items"][0]["source"]["entity_id"], str(self.owner.entity_id))
+        self.assertEqual(both["places"][0]["realm_bookmarks"]["people"][0]["realm_type"], "community")
         sources = self.call_api("get", f"/places/{place.pk}/bookmarks/", actor=self.member, query={"source": "realms"})
         self.assertEqual(sources.data["count"], 1)
         realm.audience = "private"
@@ -285,7 +292,7 @@ class ItemAPITests(TestCase):
     def test_default_pin_can_be_explicitly_chosen_and_reset_for_a_linked_place(self):
         place = Place.objects.create(provider="geoapify", external_id="default-icon", **_PLACE)
         created = self.call_api("post", "/items/", actor=self.owner, data={
-            "place_id": str(place.pk), "icon_key": "pin", "use_custom_place_icon": True,
+            "place_id": str(place.pk), "icon_key": "pin",
         })
         self.assertEqual(created.status_code, 201, created.data)
         self.assertTrue(created.data["use_custom_place_icon"])
@@ -486,6 +493,69 @@ class ItemAPITests(TestCase):
         self.assertEqual(self.call_api("patch", f"/items/{created.data['id']}/", actor=self.admin,
                                        data={"audience": "private"}).status_code, 200)
         self.assertEqual(self.call_api("get", f"/items/{created.data['id']}/", actor=self.member).status_code, 404)
+
+    def test_active_page_manages_and_shares_map_items_via_its_own_connections(self):
+        membership = self.join(self.owner, self.page, "owner")
+        as_page = {"actor": self.owner, "acting_entity": self.page.entity}
+        sources = self.call_api("get", "/items/sources/", **as_page).data
+        self.assertTrue(sources["personal"]["can_create"])
+        self.assertEqual(sources["personal"]["realm_type"], "page")
+        self.assertEqual(sources["results"], [])
+        with self.subTest("switching identity is required"):
+            self.assertEqual(self.call_api("post", "/items/", actor=self.owner, data={
+                **_PLACE, "entity_id": str(self.page.entity_id),
+            }).status_code, 404)
+        with self.subTest("page items cannot be shared with community members"):
+            self.assertEqual(self.call_api("post", "/items/", **as_page, data={
+                **_PLACE, "audience": "members",
+            }).status_code, 400)
+        pin = self.call_api("post", "/items/", **as_page, data=_PLACE)
+        self.assertEqual(pin.status_code, 201, pin.data)
+        self.assertTrue(pin.data["can_edit"])
+        self.assertEqual(pin.data["source"]["entity_id"], str(self.page.entity_id))
+        place = Place.objects.create(provider="geoapify", external_id="page-bookmark", **_PLACE)
+        bookmark = self.call_api("post", "/items/", **as_page, data={
+            "entity_id": str(self.page.entity_id), "place_id": str(place.pk),
+            "icon_key": "star", "audience": "connections",
+        })
+        self.assertEqual(bookmark.status_code, 201, bookmark.data)
+        own_map = self.call_api("get", "/items/viewport/", **as_page, query={**_VIEW, "zoom": 2, "handle": "map-page"})
+        self.assertEqual(own_map.status_code, 200, own_map.data)
+        self.assertEqual(len(own_map.data["items"]), 2)
+        self.assertEqual(own_map.data["places"][0]["personal_bookmark_icon"]["key"], "star")
+        self.assertIsNone(own_map.data["places"][0]["realm_bookmarks"])
+        path = f"/items/{bookmark.data['id']}/"
+        self.assertEqual(self.call_api("get", path, actor=self.owner).status_code, 404)
+        self.assertEqual(self.call_api("get", path, actor=self.admin).status_code, 404)
+        Connection.objects.create(action_by=self.owner.entity, involved_entity=self.friend.entity, status=True, type="single")
+        self.assertEqual(self.call_api("get", path, actor=self.friend).status_code, 404)
+        Connection.objects.create(action_by=self.friend.entity, involved_entity=self.page.entity, status=True, type="single")
+        shared = self.call_api("get", "/items/", actor=self.friend, query={"scope": "shared"}).data
+        self.assertEqual([item["id"] for item in shared["results"]], [bookmark.data["id"]])
+        page_map = self.call_api("get", "/items/", actor=self.friend, query={"handle": "map-page"}).data
+        self.assertEqual([item["id"] for item in page_map["results"]], [bookmark.data["id"]])
+        self.assertEqual(self.call_api("patch", path, actor=self.friend, data={"icon_key": "pin"}).status_code, 403)
+        attributed = self.call_api("get", f"/places/{place.pk}/", actor=self.friend).data
+        self.assertEqual(attributed["connection_bookmarks"]["people"][0]["entity_id"], str(self.page.entity_id))
+        self.assertIsNone(attributed["personal_bookmark_icon"])
+        self.assertIsNone(attributed["realm_bookmark_icon"])
+        self.assertEqual(self.call_api("patch", path, **as_page, data={"icon_key": "pin"}).status_code, 200)
+        self.assertEqual(self.call_api("delete", path, **as_page).status_code, 204)
+        membership.delete()
+        self.assertEqual(self.call_api("post", "/items/", **as_page, data=_PLACE).status_code, 403)
+
+    def test_connections_scope_uses_entity_relationships_beyond_users_and_pages(self):
+        entity = Entity.objects.create(type="bot")
+        bot = Bot.objects.create(entity=entity, name="Trail Guide", handle="trail-guide")
+        shared = self.add_item(entity, audience="connections")
+        self.add_item(entity, audience="private")
+        Connection.objects.create(action_by=entity, involved_entity=self.member.entity, status=True, type="single")
+        items = self.call_api("get", "/items/", actor=self.member, query={"scope": "shared"}).data["results"]
+        self.assertEqual([(item["id"], item["source"]["type"]) for item in items], [(str(shared.pk), "bot")])
+        self.assertEqual(self.call_api("get", f"/items/{shared.pk}/", actor=self.friend).status_code, 404)
+        bot.is_active = False
+        bot.save(update_fields=["is_active"])
+        self.assertEqual(self.call_api("get", f"/items/{shared.pk}/", actor=self.member).status_code, 404)
 
     def test_existing_admins_are_seeded_idempotently_without_changing_custom_roles(self):
         admin_role = get_default_role("admin", realm=self.community)

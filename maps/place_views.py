@@ -35,15 +35,15 @@ def public_map_posts(blocked_ids):
 def visible_connection_bookmarks(access, place_ids):
     return (
         access.visible_items()
-        .filter(place_id__in=place_ids, entity__type="user", audience=Item.Audience.CONNECTIONS)
+        .filter(place_id__in=place_ids, audience=Item.Audience.CONNECTIONS)
         .exclude(entity_id=access.actor.pk)
     )
 
 
 def visible_realm_bookmarks(access, place_ids, owner):
     if owner and owner.type == "realm":
-        return access.visible_items().filter(place_id__in=place_ids, entity=owner)
-    return access.feed().filter(place_id__in=place_ids, entity__type="realm")
+        return access.visible_items().filter(place_id__in=place_ids, entity=owner, entity__realms__type="community")
+    return access.feed().filter(place_id__in=place_ids, entity__realms__type="community")
 
 
 def bookmark_previews(query, *order):
