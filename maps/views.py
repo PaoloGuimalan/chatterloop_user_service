@@ -34,9 +34,13 @@ class PlaceSearchView(MapsNavigationView):
     def get(self, request):
         search = PlaceSearchSerializer(data=request.query_params)
         search.is_valid(raise_exception=True)
-        return Response(search_places(
-            search.validated_data["q"], search.validated_data["limit"],
+        actor = getattr(request, "entity", None)
+        response = Response(search_places(
+            search.validated_data["q"], search.validated_data["limit"], actor,
         ))
+        if actor is not None:
+            response["Cache-Control"] = "private, no-store"
+        return response
 
 
 class DirectionsView(MapsNavigationView):

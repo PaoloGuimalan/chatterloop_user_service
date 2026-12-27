@@ -13,11 +13,12 @@ from newsfeed.services.post_kinds import live_kinds_filter
 from newsfeed.services.post_visibility import visible_posts_filter
 
 from .item_views import ItemAPIView, ItemPagination
-from .item_serializers import item_source
+from .item_serializers import ItemScopeSerializer, item_source
 from .item_viewport import MAX_VIEWPORT_ITEMS, items_in_viewport
 from .models import Item, Place
 from .place_display import visible_place_types
-from .places import place_data, post_map_info, resolve_place
+from .pin_icons import get_pin_icons
+from .places import personal_bookmark_icons, place_data, post_map_info, resolve_place
 from .serializers import PlaceSelectionSerializer
 
 
@@ -39,31 +40,73 @@ def visible_connection_bookmarks(access, place_ids):
     )
 
 
-def connection_bookmarks(access, place_ids):
-    if not place_ids:
-        return {}
-    bookmarks = (
-        visible_connection_bookmarks(access, place_ids)
+def visible_realm_bookmarks(access, place_ids, owner):
+    if owner and owner.type == "realm":
+        return access.visible_items().filter(place_id__in=place_ids, entity=owner)
+    return access.feed().filter(place_id__in=place_ids, entity__type="realm")
+
+
+def bookmark_previews(query, *order):
+    return list(
+        query
         .annotate(
             place_bookmark_count=Window(Count("pk"), partition_by=F("place_id")),
             place_bookmark_row=Window(
-                RowNumber(), partition_by=F("place_id"), order_by=(F("created_at").desc(), F("pk").asc()),
+                RowNumber(), partition_by=F("place_id"), order_by=order,
             ),
         )
         .filter(place_bookmark_row__lte=3)
         .order_by("place_id", "place_bookmark_row")
     )
+
+
+def bookmark_summaries(previews):
     summaries = {}
-    for bookmark in bookmarks:
+    for bookmark in previews:
         summary = summaries.setdefault(bookmark.place_id, {"count": bookmark.place_bookmark_count, "people": []})
         summary["people"].append(item_source(bookmark.entity))
     return summaries
 
 
-def content_in_viewport(access, bounds, items, *, include_catalog):
-    bookmarked_places = {
-        item.place_id: item.place for item in items if item.place_id and item.entity.type == "user"
-    }
+def places_with_bookmarks(access, places, owner):
+    if not places:
+        return []
+    ids = [place.pk for place in places]
+    connections = bookmark_summaries(bookmark_previews(
+        visible_connection_bookmarks(access, ids), F("created_at").desc(), F("pk").asc(),
+    ))
+    realm_rows = bookmark_previews(
+        visible_realm_bookmarks(access, ids, owner),
+        F("use_custom_place_icon").desc(), F("created_at").desc(), F("pk").asc(),
+    )
+    realms = bookmark_summaries(realm_rows)
+    realm_icons = {}
+    for item in realm_rows:
+        if item.use_custom_place_icon:
+            realm_icons.setdefault(item.place_id, item.icon_key)
+    personal_icons = personal_bookmark_icons(access.actor, ids)
+    icons = get_pin_icons() if personal_icons or realm_icons else {}
+    return [
+        {
+            **place_data(place),
+            "connection_bookmarks": connections.get(place.pk),
+            "realm_bookmarks": realms.get(place.pk),
+            "personal_bookmark_icon": icons.get(personal_icons.get(place.pk)),
+            "realm_bookmark_icon": icons.get(realm_icons.get(place.pk)),
+        }
+        for place in places
+    ]
+
+
+def scope_owner(request, access):
+    query = ItemScopeSerializer(data=request.query_params)
+    query.is_valid(raise_exception=True)
+    return access.source(**query.validated_data) if query.validated_data else None
+
+
+def content_in_viewport(access, bounds, items, *, owner):
+    include_catalog = owner is None
+    bookmarked_places = {item.place_id: item.place for item in items if item.place_id}
     catalog = []
     if include_catalog:
         allowed = visible_place_types(bounds["zoom"])
@@ -71,7 +114,6 @@ def content_in_viewport(access, bounds, items, *, include_catalog):
         catalog = list(items_in_viewport(public_places, bounds).order_by("pk")[:MAX_VIEWPORT_ITEMS + 1])
 
     places = [*bookmarked_places.values(), *catalog[:MAX_VIEWPORT_ITEMS]]
-    bookmarks = connection_bookmarks(access, [place.pk for place in places])
     pins = []
     if include_catalog and bounds["include_other_items"]:
         posts = public_map_posts(access.blocked)
@@ -82,10 +124,7 @@ def content_in_viewport(access, bounds, items, *, include_catalog):
             moment_author_id=Case(When(on_feed=PostKind.MOMENT, is_anonymous=False, then=F("entity_id")), output_field=CharField()),
         )[:MAX_VIEWPORT_ITEMS + 1])
     return {
-        "places": [
-            {**place_data(place), "connection_bookmarks": bookmarks.get(place.pk)}
-            for place in places
-        ],
+        "places": places_with_bookmarks(access, places, owner),
         "content_pins": pins[:MAX_VIEWPORT_ITEMS],
         "content_truncated": len(catalog) > MAX_VIEWPORT_ITEMS or len(pins) > MAX_VIEWPORT_ITEMS,
     }
@@ -94,17 +133,26 @@ def content_in_viewport(access, bounds, items, *, include_catalog):
 class PlaceDetailView(ItemAPIView):
     def get(self, request, place_id):
         access = self.get_access(request)
+        owner = scope_owner(request, access)
         place = get_object_or_404(Place, pk=place_id)
         count = public_map_posts(access.blocked).filter(map_place=place).count()
-        bookmarks = connection_bookmarks(access, [place.pk])
-        return Response({**place_data(place), "post_count": count, "connection_bookmarks": bookmarks.get(place.pk)})
+        details, = places_with_bookmarks(access, [place], owner)
+        return Response({**details, "post_count": count})
 
 
 class PlaceConnectionBookmarksView(ItemAPIView):
     def get(self, request, place_id):
         access = self.get_access(request)
         get_object_or_404(Place.objects.only("pk"), pk=place_id)
-        bookmarks = visible_connection_bookmarks(access, [place_id]).order_by("-created_at", "pk")
+        source = request.query_params.get("source", "connections")
+        if source == "realms":
+            bookmarks = visible_realm_bookmarks(access, [place_id], scope_owner(request, access)).order_by(
+                "-use_custom_place_icon", "-created_at", "pk",
+            )
+        elif source == "connections":
+            bookmarks = visible_connection_bookmarks(access, [place_id]).order_by("-created_at", "pk")
+        else:
+            raise serializers.ValidationError({"source": "Choose connections or realms."})
         paginator = ItemPagination()
         page = paginator.paginate_queryset(bookmarks, request, view=self)
         return paginator.get_paginated_response([item_source(bookmark.entity) for bookmark in page])

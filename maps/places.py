@@ -2,7 +2,8 @@ from django.core import signing
 from django.db.models import Case, Q, Value, When
 from rest_framework.exceptions import ValidationError
 
-from .models import Place
+from .models import Item, Place
+from .pin_icons import get_pin_icons
 from .services import get_maps_service
 from .services.errors import MapsServiceError
 
@@ -20,7 +21,27 @@ def place_data(place):
     }
 
 
-def search_places(query, limit):
+def personal_bookmark_icons(actor, place_ids):
+    if actor is None or getattr(actor, "type", None) != "user" or not place_ids:
+        return {}
+    return dict(Item.objects.filter(
+        entity=actor, place_id__in=place_ids, use_custom_place_icon=True,
+    ).values_list("place_id", "icon_key"))
+
+
+def local_search_results(actor, places):
+    selected = personal_bookmark_icons(actor, [place.pk for place in places])
+    icons = get_pin_icons() if selected else {}
+    results = []
+    for place in places:
+        result = place_data(place)
+        if icon := icons.get(selected.get(place.pk)):
+            result["personal_bookmark_icon"] = icon
+        results.append(result)
+    return results
+
+
+def search_places(query, limit, actor=None):
     local = list(Place.objects.filter(Q(name__icontains=query) | Q(address__icontains=query)).order_by(
         Case(When(name__iexact=query, then=Value(0)), When(name__istartswith=query, then=Value(1)), default=Value(2)),
         "name", "pk",
@@ -29,7 +50,7 @@ def search_places(query, limit):
         result = get_maps_service().search_places(query, limit)
     except MapsServiceError:
         if local:
-            return {"places": [place_data(place) for place in local], "attribution": None}
+            return {"places": local_search_results(actor, local), "attribution": None}
         raise
 
     saved = {(place.provider, place.external_id): place for place in local}
@@ -45,7 +66,7 @@ def search_places(query, limit):
             if key in matched:
                 saved.setdefault(key, matched[key])
 
-    places = [place_data(place) for place in saved.values()]
+    places = local_search_results(actor, list(saved.values())[:limit])
     seen = set(saved)
     for (provider, external_id), row in zip(candidate_keys, provider_rows, strict=True):
         if len(places) >= limit:

@@ -107,9 +107,7 @@ class ItemViewportView(ItemAPIView):
         owner = access.source(**scope.validated_data) if scope.validated_data else None
         bounds = viewport.validated_data
         items = access.visible_items().filter(entity=owner) if owner else access.feed()
-        main_priority = Q(entity=access.actor, entity__type="user") & (
-            Q(priority=Item.Priority.MAIN) | Q(place__isnull=False)
-        )
+        main_priority = Q(entity=access.actor, entity__type="user", priority=Item.Priority.MAIN)
         always_visible = Q(entity=access.actor, entity__type="user") | Q(
             priority__in=(Item.Priority.MAIN, Item.Priority.HIGH),
         )
@@ -122,7 +120,7 @@ class ItemViewportView(ItemAPIView):
                 items_in_viewport(regular.exclude(always_visible), bounds).order_by("id")[:MAX_VIEWPORT_ITEMS + 1]
             )
         rows = main_items + always_visible_items + other_items[:MAX_VIEWPORT_ITEMS]
-        content = content_in_viewport(access, bounds, rows, include_catalog=owner is None)
+        content = content_in_viewport(access, bounds, rows, owner=owner)
         if owner is None:
             rows = list(one_bookmark_per_place(rows, access.actor))
         return Response({

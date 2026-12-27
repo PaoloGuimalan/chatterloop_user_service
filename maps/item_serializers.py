@@ -59,7 +59,7 @@ class ItemReadSerializer(serializers.ModelSerializer):
         fields = (
             "id", "kind", "name", "description", "address", "latitude", "longitude",
             "icon_key", "icon", "priority", "audience", "source", "can_edit", "created_at", "updated_at",
-            "place_id", "place",
+            "place_id", "place", "use_custom_place_icon",
         )
 
     def get_source(self, item):
@@ -92,6 +92,7 @@ class ItemWriteSerializer(PlaceSelectionSerializer):
     description = serializers.CharField(max_length=1000, allow_blank=True, required=False)
     address = serializers.CharField(max_length=500, allow_blank=True, required=False)
     icon_key = serializers.SlugField(max_length=64, required=False)
+    use_custom_place_icon = serializers.BooleanField(required=False)
     priority = serializers.ChoiceField(choices=Item.Priority.values, required=False)
     audience = serializers.ChoiceField(choices=Item.Audience.values, required=False)
 
@@ -126,6 +127,16 @@ class ItemWriteSerializer(PlaceSelectionSerializer):
             elif any(attrs.get(field, getattr(self.instance, field)) != getattr(self.instance, field)
                      for field in ("latitude", "longitude")):
                 raise serializers.ValidationError({"place_id": "A linked bookmark uses the place's coordinates."})
+        linked = bool(attrs.get("place_id", getattr(self.instance, "place_id", None)) or "place_token" in attrs)
+        if linked:
+            if "use_custom_place_icon" not in attrs and (
+                self.instance is None or ("icon_key" in attrs and attrs["icon_key"] != self.instance.icon_key)
+            ):
+                attrs["use_custom_place_icon"] = attrs.get("icon_key", DEFAULT_ICON["key"]) != DEFAULT_ICON["key"]
+        elif self.instance and self.instance.place_id:
+            attrs["use_custom_place_icon"] = False
+        else:
+            attrs.pop("use_custom_place_icon", None)
         return attrs
 
 

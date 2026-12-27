@@ -123,6 +123,7 @@ class Item(models.Model):
     latitude = models.FloatField()
     longitude = models.FloatField()
     icon_key = models.SlugField(max_length=64, default="pin")
+    use_custom_place_icon = models.BooleanField(default=False)
     priority = models.CharField(max_length=9, choices=Priority.choices, default=Priority.LOW)
     audience = models.CharField(max_length=16, choices=Audience.choices, default=Audience.PRIVATE)
     ranking_score = models.FloatField(default=0.0)
