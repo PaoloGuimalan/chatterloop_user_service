@@ -42,6 +42,18 @@ def validate_inviter(invite):
         assert_can_delegate_role(invite.created_by, invite.realm, target, invite.role)
 
 
+def _invitable_event(realm):
+    from event.feature import enabled
+    from event.models import Series
+    from event.schedule import next_occurrence
+
+    if not enabled():
+        return None
+    event = Series.objects.select_related("realm__parent").filter(pk=realm.pk, canceled_at__isnull=True).exclude(
+        access=Series.Access.ONLY_ME).first()
+    return event if event and next_occurrence(event, now(), overrides=event.overrides.all()) else None
+
+
 @transaction.atomic
 def notify_invite_review_activity(decision_id):
     from community.admin_notifications import record_admin_activity
@@ -75,6 +87,12 @@ def deliver_invitation(invite_id):
     invite.realm = realm
     if invite.status != "pending" or not realm.is_active:
         return False
+    if realm.type == "event":
+        from event.access import can_manage, check_host_access
+        event = _invitable_event(realm)
+        if (not event or not can_manage(event, invite.created_by)
+                or (invite.target_entity_id and not check_host_access(event, invite.target_entity))):
+            return False
     validate_inviter(invite)
     inviter_name = get_entity_display_username(invite.created_by)
     if invite.target_entity_id:
@@ -165,6 +183,16 @@ def transition_invite(*, actor, account=None, invite_id=None, invite_token=None,
         if actor is None:
             raise PermissionDenied('Your personal authority is required to revoke this invitation.')
     invite.realm = realm
+    if realm.type == "event":
+        from event.access import can_manage, check_host_access
+
+        event = _invitable_event(realm)
+        target = invite.target_entity or actor
+        if not event or not check_host_access(event, actor) or (accepting and not check_host_access(event, target)):
+            raise NotFound("Invite not available")
+        if ((invite.kind == "request" and target.pk != actor.pk or invite.kind == "invite" and action == "revoked")
+                and not can_manage(event, actor)):
+            raise PermissionDenied("You cannot manage this event invitation.")
     review = action in ("approve", "reject") and invite.kind == "invite"
     if not review and invite.kind == "invite" and action in ("accepted", "declined") and invite.status in ("for_approval", "rejected"):
         raise NotFound("Invite not available")

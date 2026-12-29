@@ -17,6 +17,7 @@ from django.shortcuts import get_object_or_404
 from django.db.models import (
     Q,
     Exists,
+    F,
     OuterRef,
     Count,
     ExpressionWrapper,
@@ -30,6 +31,7 @@ from user.utils.external_requests import emailer
 from user_service.services.redis import RedisPubSubClient
 from community.annotations import my_role_annotation, my_role_id_annotation, with_configuration_hints
 from entity.permissions import Permission
+from entity.services.blocking import get_blocked_account_ids
 from entity.roles import get_default_role, role_tier_filter
 from entity.services.permission_resolver import has_permission
 from entity.utils import get_entity_display_username, resolve_entity_target
@@ -128,7 +130,7 @@ class TopRealms(APIView):
                         status="pending",
                     )
                 ),
-            ).filter(type=type, is_active=True)
+            ).filter(type=type, is_active=True).exclude(type="event")
 
             if type != "server" or not (search and search.strip()):
                 top_realm_queryset = top_realm_queryset.filter(is_private=False)
@@ -209,7 +211,32 @@ class MyRealms(APIView):
                 ),
                 my_role=my_role_annotation(entity),
                 my_role_id=my_role_id_annotation(entity),
-            ).filter(is_member=True, type=type)
+            ).filter(type=type).exclude(type="event")
+
+            if type == "conference":
+                from event.access import actor_can_attend
+
+                blocked = get_blocked_account_ids(entity)
+                event_attendance = Member.objects.filter(realm_id=OuterRef("parent_id"), entity=entity,
+                    role__realm_id=F("realm_id"))
+                parent_membership = Member.objects.filter(realm_id=OuterRef("parent__parent_id"), entity=entity,
+                    role__realm_id=F("realm_id"))
+                page_follow = Follow.objects.filter(followee_id=OuterRef("parent__parent__entity_id"), follower=entity, status=True)
+                standalone = ~Q(parent__type="event") & Q(is_member=True)
+                if actor_can_attend(entity):
+                    my_realm_queryset = my_realm_queryset.alias(event_attendee=Exists(event_attendance),
+                        event_host_member=Exists(parent_membership), event_host_follower=Exists(page_follow))
+                    linked = (Q(parent__type="event", event_attendee=True, parent__event_series__canceled_at__isnull=True)
+                        & ~Q(parent__event_series__access="only_me")
+                        & ~Q(parent__event_series__host_entity_id__in=blocked)
+                        & ~Q(parent__created_by_id__in=blocked)
+                        & (Q(parent__parent__isnull=True) | Q(event_host_member=True)
+                            | (Q(parent__parent__type="page") & (Q(event_host_follower=True)
+                               | Q(parent__parent__is_private=False) | Q(parent__parent__entity=entity)))))
+                    standalone |= linked
+                my_realm_queryset = my_realm_queryset.filter(standalone).select_related("parent__event_series", "parent__parent")
+            else:
+                my_realm_queryset = my_realm_queryset.filter(is_member=True)
 
             if search:
                 my_realm_queryset = my_realm_queryset.filter(
@@ -1159,6 +1186,10 @@ class InviteView(APIView):
         """
         from community.access import lock_realm_mutation
         realm = lock_realm_mutation(realm, entity)
+        if realm.type == "event":
+            raise PermissionDenied("Request access through the event.")
+        if realm.type == "conference" and realm.parent_id and realm.parent.type == "event":
+            raise PermissionDenied("Join the event to access its conference.")
         if Realm.objects.filter(entity=entity, type="community").exists():
             return Response(
                 {

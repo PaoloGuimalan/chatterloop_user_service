@@ -21,8 +21,8 @@ class RealmTypeSchemaTests(SimpleTestCase):
 
 
 class RealmTypeSeedTests(TestCase):
-    def test_all_seven_hardcoded_choices_are_seeded_and_readable(self):
+    def test_all_realm_type_choices_are_seeded_and_readable(self):
         from community.models import Type
         self.assertEqual(set(Type.objects.values_list('code', flat=True)),
-                         {'community', 'page', 'server', 'group', 'conference', 'channel', 'voice'})
+                         {'community', 'page', 'server', 'group', 'conference', 'event', 'channel', 'voice'})
         self.assertEqual(str(Type.objects.get(code='community')), 'Community')

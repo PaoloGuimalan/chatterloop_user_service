@@ -185,6 +185,7 @@ def delete_account(account):
         publish_media_release,
     )
     from entity.services.encryption import retire_account_configurations
+    from event.models import Series
     from user.models import Account
 
     entity = account.entity
@@ -217,9 +218,9 @@ def delete_account(account):
     for message in Message.objects(sender=str(entity.id), isDeleted=False).only(
         "messageID", "conversationID", "content", "messageType"
     ):
-        if str(message.messageType or "") in ("text", "notif", "post"):
+        if str(message.messageType or "") in ("text", "notif", "post", "event") or not isinstance(message.content, str):
             continue
-        url = (message.content or "").split("%%%")[0]
+        url = message.content.split("%%%", 1)[0]
         if url.startswith("http"):
             release.append(
                 {
@@ -238,6 +239,9 @@ def delete_account(account):
         if account is None:
             raise Account.DoesNotExist
         retire_account_configurations(account)
+        Series.objects.filter(host_entity=entity, realm__parent__isnull=True, canceled_at__isnull=True).update(
+            canceled_at=now(), next_reminder_at=None, next_reminder_slot=None,
+        )
         Post.objects.filter(entity=entity, deleted_at__isnull=True).update(
             deleted_at=now(), deleted_by=entity
         )

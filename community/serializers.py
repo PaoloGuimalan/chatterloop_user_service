@@ -146,6 +146,28 @@ class RealmSerializer(serializers.ModelSerializer):
                 management_actor=role_management_actor(request, instance))
         if hasattr(instance, '_can_delete_realm'):
             data['capabilities']['can_delete_realm'] = instance._can_delete_realm
+        if instance.type == "conference" and instance.parent_id and instance.parent.type == "event":
+            from django.http import Http404
+            from event.access import event_access
+            from event.presentation import event_host
+            from event.schedule import next_occurrence
+            from django.utils import timezone
+
+            event = getattr(instance.parent, "event_series", None)
+            actor = getattr(request, "entity", None)
+            if event and actor:
+                try:
+                    joined, manager = event_access(event, actor)
+                except Http404:
+                    joined, manager = False, False
+                if joined or manager:
+                    upcoming = next_occurrence(event, timezone.now(), overrides=event.overrides.all())
+                    data.update(event_id=event.pk, event_name=event.title,
+                        event_host_name=event_host(event)["name"],
+                        starts_at=serializers.DateTimeField().to_representation(upcoming.starts_at) if upcoming else None)
+                    if joined:
+                        data["is_member"] = True
+            data["parent"] = None  # The linked event's generic realm fields are not a conference payload.
         return data
 
     class Meta:

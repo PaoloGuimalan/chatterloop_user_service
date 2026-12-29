@@ -55,7 +55,8 @@ def page_ownership_blockers(realm):
     if realm.type != 'page':
         return Realm.objects.none()
     return Realm.objects.filter(member__entity_id=realm.entity_id, member__role__realm_id=F('pk'),
-                               member__role__code='owner', member__role__is_default=True).exclude(pk=realm.pk)
+                               member__role__code='owner', member__role__is_default=True).exclude(
+                                   pk__in=descendant_realms(realm.pk).values("pk"))
 
 
 def validate_deletion_hierarchy(realm):
@@ -66,7 +67,10 @@ def validate_deletion_hierarchy(realm):
         parent = nodes.get(str(row['parent_id']))
         if parent is None:
             parent = Realm.objects.filter(pk=row['parent_id']).values('type').first()
-        if row['type'] not in {'group','channel','voice'} or not parent or parent['type'] != 'server':
+        parent_kind = parent['type'] if parent else None
+        if not (parent_kind == "server" and row["type"] in {"group", "channel", "voice"}
+                or parent_kind in {"community", "page", "group"} and row["type"] == "event"
+                or parent_kind == "event" and row["type"] == "conference"):
             raise LifecycleConflict({'code':'REALM_INVALID_HIERARCHY','message':'This realm has an invalid parent or child relationship. Correct it before deletion.'})
 
 

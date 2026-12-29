@@ -17,6 +17,7 @@ PURPOSES_BY_REALM_TYPE = {
     "group": ("join",),
     "server": ("join",),
     "conference": ("join",),
+    "event": ("join",),
     "page": ("manage", "follow"),
 }
 
@@ -98,6 +99,7 @@ def invite_sentence(inviter_name, realm_name, realm_type, purpose, role=None):
         "group": "the group",
         "server": "the server",
         "conference": "the conference",
+        "event": "the event",
     }.get(realm_type, "")
     return f"{inviter_name} invited you to join {noun} {realm_name}.".replace("  ", " ")
 

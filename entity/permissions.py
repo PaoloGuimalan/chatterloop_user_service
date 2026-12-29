@@ -98,6 +98,7 @@ class Permission:
     REALM_PERMISSIONS_MANAGE = "realm.permissions.manage"
     REALM_NOTIFICATIONS_VIEW = "realm.notifications.view"
     REALM_MAP_ITEM_CREATE = "realm.map.item.create"
+    REALM_EVENT_CREATE = "realm.event.create"
 
     # --- Entity-type-scope capabilities (resolved via the acting entity's own
     # .type - user vs realm - unlike REALM_SCOPED above, which is about a
@@ -148,7 +149,7 @@ class Permission:
         REALM_POST_SUBMIT, REALM_POST_PUBLISH, REALM_POST_REVIEW,
         REALM_POST_TAKEDOWN, REALM_POST_ARCHIVE, REALM_INVITE_PUBLISH,
         REALM_INVITE_REVIEW, REALM_ROLES_MANAGE, REALM_PERMISSIONS_MANAGE,
-        REALM_NOTIFICATIONS_VIEW, REALM_MAP_ITEM_CREATE,
+        REALM_NOTIFICATIONS_VIEW, REALM_MAP_ITEM_CREATE, REALM_EVENT_CREATE,
     }
 
     ENTITY_TYPE_SCOPED = {
@@ -210,6 +211,7 @@ REALM_ROLE_DEFAULT_PERMISSIONS = {
         Permission.REALM_CHANNEL_CREATE,
         Permission.REALM_MEDIA_UPDATE,
         Permission.REALM_MAP_ITEM_CREATE,
+        Permission.REALM_EVENT_CREATE,
     },
     MemberRole.MODERATOR: {
         Permission.REALM_REQUEST_APPROVE,

@@ -178,6 +178,22 @@ class PostSerializer(CommunityContributionMixin, serializers.ModelSerializer):
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
+        if instance.content_type == "event":
+            from django.http import Http404
+            from event.models import Series
+            from event.presentation import event_data
+            from event.views import slot_data
+
+            request = self.context.get("request")
+            actor = getattr(request, "entity", None)
+            series = Series.objects.filter(announcement_reference=instance.pk).select_related("realm__parent", "place").first() if actor else None
+            if series:
+                try:
+                    data["event"] = event_data(series, actor, slot_data(series), include_meeting=False)
+                except Http404:
+                    data["event"] = None
+            else:
+                data["event"] = None
         if instance.content_type == "scene":
             counts = getattr(self, "scene_save_counts", {})
             data["saves_count"] = (

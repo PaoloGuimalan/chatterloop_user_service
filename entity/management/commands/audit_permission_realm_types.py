@@ -12,7 +12,8 @@ class Command(BaseCommand):
     help = 'Report invalid realm permission metadata and historical grants without changing records.'
 
     def handle(self, *args, **options):
-        builtins = import_module('entity.migrations.0029_permission_realm_types').REALM_TYPES_BY_CODE
+        builtins = set(import_module('entity.migrations.0029_permission_realm_types').REALM_TYPES_BY_CODE)
+        builtins.add('realm.event.create')
         for realm in Realm.objects.exclude(type__in=dict(realm_type_choices())).order_by('pk'):
             self.stdout.write(f'Unknown realm type: {realm.pk}: {realm.type}')
         for entry in PermissionCatalogEntry.objects.filter(scope='realm').prefetch_related('realm_types').order_by('code'):

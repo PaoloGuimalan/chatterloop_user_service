@@ -1,0 +1,14 @@
+from django.urls import path
+from event import views
+
+app_name = "event"
+
+urlpatterns = [
+    path("", views.CalendarView.as_view(), name="calendar"),
+    path("hosts/", views.HostView.as_view(), name="hosts"),
+    path("<str:event_id>/", views.SeriesView.as_view(), name="series"),
+    path("<str:event_id>/participation/", views.ParticipationView.as_view(), name="participation"),
+    path("<str:event_id>/invites/", views.EventInvitesView.as_view(), name="invites"),
+    path("<str:event_id>/invites/<str:invite_id>/", views.InviteDecisionView.as_view(), name="invite-decision"),
+    path("<str:event_id>/occurrences/<str:slot>/", views.OccurrenceView.as_view(), name="occurrence"),
+]

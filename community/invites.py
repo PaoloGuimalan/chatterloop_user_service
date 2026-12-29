@@ -94,6 +94,15 @@ def assert_can_invite(entity, realm, purpose, role, *, fresh=False):
     configured role grants can now revoke it. Administrative role invitations
     retain their additional owner/delegation guard.
     """
+    if realm.type == "conference" and realm.parent_id and realm.parent.type == "event":
+        raise InviteError("Invite people through the event.", 403)
+    if realm.type == "event":
+        from event.access import can_manage
+        from event.feature import enabled
+        from event.models import Series
+        event = Series.objects.filter(pk=realm.pk).select_related("realm__parent").first()
+        if not enabled() or not event or event.canceled_at or event.access == Series.Access.ONLY_ME or not can_manage(event, entity):
+            raise InviteError("You cannot invite people to this event.", 403)
     if realm.type in ("group", "server"):
         if not (_acts_as_realm(entity, realm) or _is_member(entity, realm)):
             raise InviteError("Only members can invite people here", 403)
@@ -258,6 +267,10 @@ def create_invite(
     initial_status = invitation_status(inviter, realm)
 
     if target_entity is not None:
+        if realm.type == "event":
+            from event.access import check_host_access
+            if not check_host_access(realm.event_series, target_entity):
+                raise InviteError("This person cannot access the event host.", 403)
         if Realm.objects.filter(entity=target_entity, type="community").exists():
             raise InviteError("Communities cannot join or manage other realms", 400)
         if str(target_entity.id) == str(inviter.id):

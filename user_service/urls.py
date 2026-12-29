@@ -38,6 +38,7 @@ urlpatterns = [
                 path("entity/", include("entity.urls", namespace="api-entity")),
                 path("interests/", include("interests.urls", namespace="api-interests")),
                 path("maps/", include("maps.urls", namespace="api-maps")),
+                path("events/", include("event.urls", namespace="api-events")),
             ]
         ),
     ),

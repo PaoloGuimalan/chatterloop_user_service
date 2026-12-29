@@ -59,7 +59,7 @@ class PermissionRealmTypesFormTests(TestCase):
         saved.refresh_from_db()
         self.assertEqual(list(saved.realm_types.values_list('code', flat=True)), ['page', 'server'])
         self.assertEqual({str(key) for key, _ in form.fields['realm_types'].choices},
-                         {'page', 'community', 'server', 'conference', 'group', 'channel', 'voice'})
+                         {'page', 'community', 'server', 'conference', 'event', 'group', 'channel', 'voice'})
 
     def test_read_only_audit_reports_invalid_metadata_custom_codes_and_unknown_realm_types(self):
         from community.models import Realm

@@ -121,6 +121,16 @@ class ItemViewportView(ItemAPIView):
             )
         rows = main_items + always_visible_items + other_items[:MAX_VIEWPORT_ITEMS]
         content = content_in_viewport(access, bounds, rows, owner=owner)
+        if request.query_params.get("include_events") == "true":
+            from event.feature import enabled as events_enabled
+            from event.map_feed import event_pins
+
+            pins = event_pins(access.actor, bounds, owner=owner) if events_enabled() else []
+            covered = {pin["place_id"] for pin in pins if pin["place_id"]}
+            content["event_pins"] = pins
+            if covered:
+                content["places"] = [place for place in content["places"] if str(place["place_id"]) not in covered]
+                rows = [item for item in rows if not item.place_id or str(item.place_id) not in covered]
         if owner is None:
             rows = list(one_bookmark_per_place(rows, access.actor))
         return Response({

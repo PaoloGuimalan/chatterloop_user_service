@@ -39,7 +39,7 @@ class Message(Document):
     sender = StringField(required=True)
     receivers = ListField(StringField())
     seeners = ListField(StringField())
-    content = StringField()
+    content = DynamicField()
     messageDate = EmbeddedDocumentField(MessageDate)
     isReply = BooleanField(default=False)
     # A message id string (a reply to a message - every message ever written
