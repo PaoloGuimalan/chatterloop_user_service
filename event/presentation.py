@@ -1,13 +1,16 @@
+from zoneinfo import ZoneInfo
+
 from django.utils import timezone
 
 from community.models import Invite
 from event.access import event_access
 from event.models import Series
+from event.schedule import occurrence_for
 from maps.places import place_data
 
 
-def occurrence_venue(series, occurrence):
-    override = occurrence.override
+def occurrence_venue(series, occurrence=None):
+    override = occurrence.override if occurrence else None
     if override and override.override_venue:
         place = override.place_override
         lat, lng = override.pin_latitude_override, override.pin_longitude_override
@@ -34,6 +37,33 @@ def event_host(series):
         "profile": parent.profile if parent else account.profile if account else None}
 
 
+def conference_data(series):
+    room = series.realm.children.filter(type="conference", is_active=True, deletion_requested_at__isnull=True).first()
+    return {"id": room.pk, "slug": room.slug, "name": room.name} if room else None
+
+
+def series_edit_data(series, actor):
+    zone = ZoneInfo(series.time_zone)
+    data = event_data(series, actor, include_meeting=False)
+    data.update(
+        parent_id=series.realm.parent_id,
+        starts_local=series.starts_at.astimezone(zone).replace(tzinfo=None).isoformat(),
+        ends_local=series.ends_at.astimezone(zone).replace(tzinfo=None).isoformat(),
+        venue=occurrence_venue(series),
+        announcement_audience=series.announcement_audience,
+        conference=conference_data(series),
+        external_meeting_url=series.external_meeting_url,
+    )
+    return data
+
+
+def is_rescheduled(series, occurrence):
+    if not occurrence or not occurrence.override or occurrence.override.starts_at_override is None:
+        return False
+    scheduled = occurrence_for(series, occurrence.slot)
+    return scheduled is None or (occurrence.starts_at, occurrence.ends_at) != (scheduled.starts_at, scheduled.ends_at)
+
+
 def event_data(series, actor, occurrence=None, *, access=None, at=None, include_meeting=True):
     joined, manager = access if access is not None else event_access(series, actor)
     event_at = at or timezone.now()
@@ -55,6 +85,7 @@ def event_data(series, actor, occurrence=None, *, access=None, at=None, include_
         "description": (override.description_override if override and override.description_override is not None else series.description)
             if can_see_venue else None,
         "access": series.access, "status": status, "joined": joined, "can_manage": manager, "attendance": attendance,
+        "is_rescheduled": is_rescheduled(series, occurrence),
         "invite_id": str(invite.pk) if attendance in ("invited", "request_pending") else None,
         "can_join": not joined and attendance != "invited" and not canceled and status != "ended" and series.access == Series.Access.PUBLIC,
         "can_request": not joined and attendance not in ("invited", "request_pending") and not canceled and status != "ended" and series.access == Series.Access.PRIVATE,
@@ -65,8 +96,7 @@ def event_data(series, actor, occurrence=None, *, access=None, at=None, include_
         "venue": occurrence_venue(series, occurrence) if can_see_venue and occurrence else None,
     }
     if include_meeting and (joined or manager) and status not in ("ended", "canceled"):
-        room = series.realm.children.filter(type="conference", is_active=True, deletion_requested_at__isnull=True).first()
-        if room:
-            result["conference"] = {"id": room.pk, "slug": room.slug, "name": room.name}
+        if conference := conference_data(series):
+            result["conference"] = conference
         result["external_meeting_url"] = series.external_meeting_url
     return result

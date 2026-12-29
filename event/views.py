@@ -25,9 +25,9 @@ from event.access import HOST_TYPES, can_create_for, event_access, memberships, 
 from event.announcements import enqueue_announcement, set_announcement
 from event.feature import enabled
 from event.models import OccurrenceOverride, Series
-from event.presentation import event_data
+from event.presentation import event_data, series_edit_data
 from event.schedule import in_range, is_slot, next_occurrence, occurrence_for
-from event.serializers import OccurrenceInput, SeriesInput, absolute_range
+from event.serializers import OccurrenceInput, SeriesInput, TimeZoneQuery, absolute_range
 from event.writes import configure_conference, create_series, reminder_pointer, venue_from_input, zone_for
 
 
@@ -177,9 +177,21 @@ class HostView(EventAPI):
         return response
 
 
+class TimeZoneView(EventAPI):
+    def get(self, request):
+        query = TimeZoneQuery(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        values = query.validated_data
+        venue = {"place": None, "pin_latitude": values.get("latitude"), "pin_longitude": values.get("longitude")}
+        return Response({"time_zone": zone_for(venue, None, values.get("device_time_zone")).key})
+
+
 class SeriesView(EventAPI):
     def get(self, request, event_id):
         series = self.series(request, event_id)
+        if request.query_params.get("edit") == "1":
+            require_management(series, request.entity)
+            return Response(series_edit_data(series, request.entity))
         return Response(event_data(series, request.entity, slot_data(series)))
 
     @transaction.atomic

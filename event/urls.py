@@ -6,6 +6,7 @@ app_name = "event"
 urlpatterns = [
     path("", views.CalendarView.as_view(), name="calendar"),
     path("hosts/", views.HostView.as_view(), name="hosts"),
+    path("time-zone/", views.TimeZoneView.as_view(), name="time-zone"),
     path("<str:event_id>/", views.SeriesView.as_view(), name="series"),
     path("<str:event_id>/participation/", views.ParticipationView.as_view(), name="participation"),
     path("<str:event_id>/invites/", views.EventInvitesView.as_view(), name="invites"),

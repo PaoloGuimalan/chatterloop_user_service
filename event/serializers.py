@@ -20,20 +20,32 @@ class WallTime(serializers.Field):
         return parsed
 
 
-class VenueInput(serializers.Serializer):
-    place_id = serializers.UUIDField(required=False)
-    place_token = serializers.CharField(max_length=4096, required=False)
-    map_item_id = serializers.UUIDField(required=False)
+class CoordinatesInput(serializers.Serializer):
     latitude = serializers.FloatField(min_value=-90, max_value=90, required=False)
     longitude = serializers.FloatField(min_value=-180, max_value=180, required=False)
-    label = serializers.CharField(max_length=250, allow_blank=True, required=False)
-    address = serializers.CharField(max_length=500, allow_blank=True, required=False)
-    instructions = serializers.CharField(max_length=5000, allow_blank=True, required=False)
 
     def validate(self, values):
         if any(not isfinite(values[key]) for key in ("latitude", "longitude") if key in values):
             raise serializers.ValidationError("Use finite coordinates.")
         return values
+
+
+class VenueInput(CoordinatesInput):
+    place_id = serializers.UUIDField(required=False)
+    place_token = serializers.CharField(max_length=4096, required=False)
+    map_item_id = serializers.UUIDField(required=False)
+    label = serializers.CharField(max_length=250, allow_blank=True, required=False)
+    address = serializers.CharField(max_length=500, allow_blank=True, required=False)
+    instructions = serializers.CharField(max_length=5000, allow_blank=True, required=False)
+
+
+class TimeZoneQuery(CoordinatesInput):
+    device_time_zone = serializers.CharField(max_length=128, required=False)
+
+    def validate(self, values):
+        if ("latitude" in values) != ("longitude" in values):
+            raise serializers.ValidationError("Provide both latitude and longitude.")
+        return super().validate(values)
 
 
 def absolute_range(start, end, zone):
