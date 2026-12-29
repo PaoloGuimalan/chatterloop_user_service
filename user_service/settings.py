@@ -61,14 +61,11 @@ def build_cassandra_auth_provider():
     return PlainTextAuthProvider("token", CASSANDRA_DB_TOKEN)
 
 
-if os.getenv("DJANGO_SETTINGS_MODULE") == "event.cron_settings":
-    # The event job uses PostgreSQL and RabbitMQ only.
-    CASSANDRA_AUTH_PROVIDER = None
-    CASSANDRA_CLOUD_CONFIG = {}
-else:
-    CASSANDRA_BUNDLE_PATH = build_cassandra_bundle_path()
-    CASSANDRA_AUTH_PROVIDER = build_cassandra_auth_provider()
-    CASSANDRA_CLOUD_CONFIG = {"secure_connect_bundle": str(CASSANDRA_BUNDLE_PATH)}
+CASSANDRA_BUNDLE_PATH = build_cassandra_bundle_path()
+CASSANDRA_AUTH_PROVIDER = build_cassandra_auth_provider()
+CASSANDRA_CLOUD_CONFIG = {
+    "secure_connect_bundle": str(CASSANDRA_BUNDLE_PATH),
+}
 
 DEBUG = os.getenv("DEBUG", "").strip().lower() in ("1", "true", "yes", "on")
 SECRET_KEY = os.getenv("SECRET_KEY")

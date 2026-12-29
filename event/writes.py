@@ -62,8 +62,8 @@ def venue_from_input(data, actor):
     return values
 
 
-def reminder_pointer(series, at, *, after=None):
-    occurrence = next_occurrence(series, at, overrides=series.overrides.all(), for_reminder=True, after=after)
+def reminder_pointer(series, at):
+    occurrence = next_occurrence(series, at, overrides=series.overrides.all(), for_reminder=True)
     series.next_reminder_at = occurrence.starts_at - timedelta(hours=1) if occurrence else None
     series.next_reminder_slot = occurrence.slot if occurrence else None
 

@@ -4,7 +4,7 @@ from rest_framework.exceptions import PermissionDenied
 
 from community.access import active_realms, effective_realm_access
 from community.models import Invite, Member, Realm
-from entity.models import Block, Connection, Follow
+from entity.models import Connection, Follow
 from entity.permissions import Permission
 from entity.services.blocking import get_blocked_account_ids
 from entity.services.permission_resolver import has_active_permission
@@ -112,27 +112,3 @@ def require_management(series, actor):
     _, manager = event_access(series, actor)
     if not manager:
         raise PermissionDenied("You cannot manage this event.")
-
-
-def reminder_recipients(series):
-    """Get eligible current attendees in one query, including identity and host access."""
-    host = series.realm.parent
-    restricted = (series.host_entity_id, series.realm.created_by_id)
-    blocking = Block.objects.filter(
-        Q(blocker_id=OuterRef("entity_id"), blocked_id__in=restricted)
-        | Q(blocked_id=OuterRef("entity_id"), blocker_id__in=restricted))
-    rows = Member.objects.filter(realm_id=series.pk, role__realm_id=F("realm_id")).filter(
-        Q(entity__type="user", entity__users__is_active=True)
-        | Q(entity__type="realm", entity__realms__in=active_realms(Realm.objects.filter(type="page"))),
-        ~Exists(blocking),
-    )
-    if series.access == Series.Access.ONLY_ME:
-        return rows.filter(entity_id=series.realm.created_by_id).values_list("entity_id", flat=True)
-    if host and (host.type != "page" or host.is_private):
-        parent_member = Member.objects.filter(realm=host, entity_id=OuterRef("entity_id"), role__realm_id=F("realm_id"))
-        admitted = Q(Exists(parent_member))
-        if host.type == "page":
-            follower = Follow.objects.filter(follower_id=OuterRef("entity_id"), followee_id=host.entity_id, status=True)
-            admitted |= Q(entity_id=host.entity_id) | Q(Exists(follower))
-        rows = rows.filter(admitted)
-    return rows.values_list("entity_id", flat=True)
