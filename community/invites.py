@@ -497,7 +497,7 @@ def _publish(entity_id, event, result):
         logger.exception("Failed to publish %s", event)
 
 
-def _add_member(entity, realm, added_by, role=None):
+def _add_member(entity, realm, added_by, role=None, *, handled_by=None):
     assigned_role = role
     if role is None:
         role = get_default_role("member", realm=realm)
@@ -515,6 +515,10 @@ def _add_member(entity, realm, added_by, role=None):
         from community.admin_notifications import notify_member_joined
 
         transaction.on_commit(lambda: notify_member_joined(str(member.pk)))
+    if created and realm.type == "event":
+        from event.notifications import MEMBER_JOINED, queue_activity
+
+        queue_activity(realm.pk, MEMBER_JOINED, member.pk, entity.pk, handled_by=handled_by)
     return created
 
 
@@ -535,7 +539,7 @@ def post_joined_notice(conversation_id, entity):
     )
 
 
-def accept_side_effects(invite, entity):
+def accept_side_effects(invite, entity, *, handled_by=None):
     """
     What accepting an INVITE does, by purpose and realm type. Runs inside the
     caller's transaction; the live events go out on commit.
@@ -558,10 +562,10 @@ def accept_side_effects(invite, entity):
     if invite.purpose == "manage":
         if invite.role_id is None or role_tier(invite.role) == "owner" or invite.role.realm_id not in (None, realm.pk):
             raise InviteError("This management invite has no valid role")
-        _add_member(entity, realm, added_by, role=invite.role)
+        _add_member(entity, realm, added_by, role=invite.role, handled_by=handled_by)
         return
 
-    joined = _add_member(entity, realm, added_by)
+    joined = _add_member(entity, realm, added_by, handled_by=handled_by)
 
     if realm.type == "group" and joined:
         post_joined_notice(realm.realm_id, entity)

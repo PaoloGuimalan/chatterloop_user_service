@@ -2,7 +2,7 @@ from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db import IntegrityError, transaction
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Exists, F, OuterRef, Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -18,14 +18,18 @@ from community.invite_review import transition_invite
 from community.invite_rules import InviteError
 from community.invites import create_invite
 from community.models import Invite, Member, Realm
-from community.serializers import InviteSerializer
+from community.serializers import InviteSerializer, RealmMemberSerializer
 from entity.models import EntityPermission, PermissionCatalogEntry, RolePermission
 from entity.permissions import Permission
+from entity.services.permission_resolver import has_active_permission
 from event.access import HOST_TYPES, can_create_for, event_access, memberships, require_management, visible_series
-from event.announcements import enqueue_announcement, set_announcement
+from event.announcements import enqueue_announcement, refresh_group_announcement, set_announcement
 from event.feature import enabled
 from event.models import OccurrenceOverride, Series
-from event.presentation import event_data, series_edit_data
+from event.notifications import (
+    JOIN_REQUEST, MEMBER_JOINED, UPDATED, acknowledge_activity, history_page, queue_activity, queue_request_settlement,
+)
+from event.presentation import conference_data, event_data, occurrence_venue, series_edit_data
 from event.schedule import in_range, is_slot, next_occurrence, occurrence_for
 from event.serializers import OccurrenceInput, SeriesInput, TimeZoneQuery, absolute_range
 from event.writes import configure_conference, create_series, reminder_pointer, venue_from_input, zone_for
@@ -204,6 +208,7 @@ class SeriesView(EventAPI):
         form.is_valid(raise_exception=True)
         values = dict(form.validated_data)
         mode, room_id = values.pop("conference", None), values.pop("conference_id", None)
+        conference_before = conference_data(series) if mode else None
         new_access = values.get("access", series.access)
         if new_access == Series.Access.ONLY_ME and series.realm.parent and series.realm.parent.type != "page":
             raise ValidationError({"access": "Only me is available for your own calendar."})
@@ -214,23 +219,35 @@ class SeriesView(EventAPI):
             series.realm.is_private = new_access != Series.Access.PUBLIC
             series.realm.name = values.get("title", series.title)[:150]
             series.realm.save(update_fields=["is_private", "name"])
+        changed = any(getattr(series, field) != value for field, value in values.items())
         for field, value in values.items():
             setattr(series, field, value)
         if {"starts_at", "ends_at", "time_zone", "repeat_frequency", "repeat_weekdays"} & values.keys():
             reminder_pointer(series, timezone.now())
-        series.save()
+        if changed:
+            series.save()
         configure_conference(series, request.entity, mode, room_id)
-        if {"access", "announcement_audience"} & values.keys():
+        if not changed and mode and conference_data(series) != conference_before:
+            changed = True
+            series.save(update_fields=["updated_at"])
+        if ({"access", "announcement_audience"} & values.keys()
+                and (not series.realm.parent or series.realm.parent.type != "group")):
             set_announcement(series)
+        if changed:
+            refresh_group_announcement(series)
+            queue_activity(series.pk, UPDATED, f"{series.pk}:{series.updated_at.isoformat()}", request.entity.pk)
         return Response(event_data(series, request.entity, slot_data(series)))
 
     @transaction.atomic
     def delete(self, request, event_id):
         series = self.series(request, event_id, write=True)
         require_management(series, request.entity)
-        series.canceled_at = series.canceled_at or timezone.now()
-        reminder_pointer(series, timezone.now())
-        series.save(update_fields=["canceled_at", "next_reminder_at", "next_reminder_slot", "updated_at"])
+        if not series.canceled_at:
+            series.canceled_at = timezone.now()
+            reminder_pointer(series, series.canceled_at)
+            series.save(update_fields=["canceled_at", "next_reminder_at", "next_reminder_slot", "updated_at"])
+            refresh_group_announcement(series)
+            queue_activity(series.pk, UPDATED, f"{series.pk}:{series.updated_at.isoformat()}", request.entity.pk)
         return Response(event_data(series, request.entity, slot_data(series)))
 
 
@@ -280,10 +297,24 @@ class OccurrenceView(EventAPI):
             override.starts_at_override, override.ends_at_override = absolute_range(
                 values.get("starts_local", current.starts_at), values.get("ends_local", current.ends_at), zone)
         override.save()
+        updated = occurrence_for(series, day, override)
         if {"starts_local", "ends_local", "canceled"} & values.keys():
             reminder_pointer(series, timezone.now())
             series.save(update_fields=["next_reminder_at", "next_reminder_slot"])
-        return Response(event_data(series, request.entity, occurrence_for(series, day, override)))
+        if occurrence_fields(series, current) != occurrence_fields(series, updated):
+            series.save(update_fields=["updated_at"])
+            refresh_group_announcement(series)
+            queue_activity(series.pk, UPDATED, f"{series.pk}:{series.updated_at.isoformat()}", request.entity.pk,
+                occurrence_id=day.isoformat())
+        return Response(event_data(series, request.entity, updated))
+
+
+def occurrence_fields(series, occurrence):
+    override = occurrence.override
+    title = override.title_override if override and override.title_override is not None else series.title
+    description = override.description_override if override and override.description_override is not None else series.description
+    return (title, description, occurrence.starts_at, occurrence.ends_at, occurrence.time_zone,
+            occurrence.canceled, occurrence_venue(series, occurrence))
 
 
 class ParticipationView(EventAPI):
@@ -297,19 +328,27 @@ class ParticipationView(EventAPI):
             if manager:
                 raise ValidationError("The organizer cannot leave their own event.")
             memberships(actor).filter(realm_id=series.pk).delete()
-            Invite.objects.filter(realm_id=series.pk, kind="request", status="pending", target_entity=actor).update(
-                status="revoked", resolved_at=timezone.now())
+            pending = Invite.objects.filter(realm_id=series.pk, kind="request", status="pending", target_entity=actor)
+            request_ids = list(pending.values_list("pk", flat=True))
+            if request_ids:
+                pending.update(status="revoked", resolved_at=timezone.now())
+                queue_request_settlement(series.pk, request_ids)
             return Response({"joined": False})
         if series.canceled_at or not next_occurrence(series, timezone.now(), overrides=series.overrides.all()):
             raise ValidationError("This event is no longer accepting attendees.")
         if action == "join" and series.access == Series.Access.PUBLIC:
-            Member.objects.get_or_create(realm_id=series.pk, entity=actor, defaults={"added_by": actor})
+            member, created = Member.objects.get_or_create(realm_id=series.pk, entity=actor,
+                defaults={"added_by": actor, "date_joined": timezone.now()})
+            if created:
+                queue_activity(series.pk, MEMBER_JOINED, member.pk, actor.pk)
             return Response({"joined": True})
         if action == "request" and series.access == Series.Access.PRIVATE:
             if joined:
                 return Response({"joined": True})
-            invite, _ = Invite.objects.get_or_create(realm_id=series.pk, kind="request", status="pending",
+            invite, created = Invite.objects.get_or_create(realm_id=series.pk, kind="request", status="pending",
                 target_entity=actor, defaults={"created_by": actor})
+            if created:
+                queue_activity(series.pk, JOIN_REQUEST, invite.pk, actor.pk)
             return Response(InviteSerializer(invite).data)
         raise PermissionDenied("This event uses a different join method.")
 
@@ -323,6 +362,8 @@ class EventInvitesView(EventAPI):
         invites = Invite.objects.filter(realm_id=series.pk, kind=kind)
         if state := request.query_params.get("status"):
             invites = invites.filter(status=state)
+        if target_id := request.query_params.get("target_id"):
+            invites = invites.filter(pk=target_id)
         pager = EventPagination()
         page = pager.paginate_queryset(invites.order_by("-created_at", "pk"), request, view=self)
         return pager.get_paginated_response(InviteSerializer(page, many=True).data)
@@ -351,3 +392,49 @@ class InviteDecisionView(EventAPI):
         invite = transition_invite(actor=request.entity, account=request.user, invite_id=invite_id,
             action=request.data.get("action"), realm_id=event_id, expected_status="pending")
         return Response(InviteSerializer(invite).data)
+
+
+class EventMembersView(EventAPI):
+    def get(self, request, event_id):
+        series = self.series(request, event_id)
+        if not has_active_permission(request.entity, Permission.REALM_MEMBER_VIEW, series.realm, fresh=True):
+            raise PermissionDenied("You cannot view this event’s attendees.")
+        members = Member.objects.filter(realm_id=series.pk, role__realm_id=series.pk).select_related(
+            "role", "entity__users", "entity__realms", "entity__bots", "added_by__users", "added_by__realms", "added_by__bots",
+        )
+        if search := request.query_params.get("search", "").strip()[:150]:
+            if search.startswith("@"):
+                handle = search[1:]
+                members = members.filter(Q(entity__users__username__icontains=handle)
+                    | Q(entity__realms__slug__icontains=handle) | Q(entity__bots__handle__icontains=handle))
+            else:
+                members = members.filter(Q(entity__users__first_name__icontains=search)
+                    | Q(entity__users__middle_name__icontains=search) | Q(entity__users__last_name__icontains=search)
+                    | Q(entity__realms__name__icontains=search) | Q(entity__bots__name__icontains=search))
+        pager = EventPagination()
+        page = pager.paginate_queryset(members.order_by(F("date_joined").desc(nulls_last=True), "pk"), request, view=self)
+        return pager.get_paginated_response(RealmMemberSerializer(page, many=True).data)
+
+
+class EventNotificationsView(EventAPI):
+    def get(self, request, event_id):
+        series = self.series(request, event_id)
+        require_management(series, request.entity)
+        try:
+            page = max(1, int(request.query_params.get("page", 1)))
+            size = max(1, min(50, int(request.query_params.get("page_size", 20))))
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Invalid notification pagination") from exc
+        return Response(history_page(series, request, page, size))
+
+    @transaction.atomic
+    def post(self, request, event_id):
+        series = self.series(request, event_id, write=True)
+        require_management(series, request.entity)
+        revision = request.data.get("activity_revision")
+        ids = request.data.get("notification_ids", [])
+        if type(revision) is not int or revision < 0:
+            raise ValidationError("Invalid activity revision")
+        if not isinstance(ids, list) or len(ids) > 1000 or any(not isinstance(value, str) or not 0 < len(value) <= 200 for value in ids):
+            raise ValidationError("Invalid notification IDs")
+        return Response({"status": True, "acknowledged": acknowledge_activity(series, request.entity, ids)})

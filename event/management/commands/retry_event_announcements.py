@@ -1,7 +1,5 @@
 from django.core.management.base import BaseCommand
 
-from django.db.models import Q
-
 from event.announcements import publish_announcement
 from event.feature import enabled
 from event.models import Series
@@ -17,8 +15,7 @@ class Command(BaseCommand):
         if not enabled():
             self.stdout.write("Calendar is disabled.")
             return
-        rows = Series.objects.filter(announcement_status=Series.Announcement.PENDING).filter(
-            Q(canceled_at__isnull=True) | ~Q(realm__parent__type="group")).order_by("created_at").values_list("pk", flat=True)
+        rows = Series.objects.filter(announcement_status=Series.Announcement.PENDING).order_by("created_at").values_list("pk", flat=True)
         if not options["apply"]:
             self.stdout.write(f"{rows.count()} event announcements pending.")
             return

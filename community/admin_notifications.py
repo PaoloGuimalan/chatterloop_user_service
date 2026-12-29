@@ -174,25 +174,9 @@ def _save_preview(realm, recipient):
         return
     # The existing Mongo _id is the unique slot, shared with the Node writer.
     # Concurrent activity replaces this row instead of deleting another write.
-    slot_key = json.dumps(
-        ["community_admin_preview", str(realm.entity_id), str(recipient)],
-        separators=(",", ":"),
-    )
-    slot_id = ObjectId(hashlib.sha256(slot_key.encode()).hexdigest()[:24])
-    while True:
-        previous = Notification.objects(id=slot_id).first()
-        previous_id = previous.notificationID if previous else None
-        cutoff = _timestamp()
-        unread = _admin_inbox(realm, recipient).filter(
-            isRead=False, date__date__lte=cutoff
-        )
-        if not unread.first():
-            return
-        count = unread.count()
-        if not count:
-            return
+    def build_preview(count, cutoff):
         noun = "activity" if count == 1 else "activities"
-        preview = Notification(
+        return Notification(
             notificationID="NTF_community_preview_" + str(uuid.uuid4()),
             referenceID=str(realm.entity_id),
             referenceStatus=True,
@@ -211,6 +195,46 @@ def _save_preview(realm, recipient):
             redirects=_redirects(realm),
             isRead=False,
         )
+
+    preview = save_unread_preview(
+        "community_admin_preview", realm.entity_id, recipient,
+        lambda: _admin_inbox(realm, recipient), build_preview,
+    )
+    if preview is None:
+        return
+    Notification.objects(
+        type=ADMIN_ACTIVITY,
+        toUserID=str(recipient),
+        fromUserID=str(realm.entity_id),
+        id__ne=preview.id,
+    ).delete()
+    _reconcile_previews(realm, recipient)
+    unread_preview = Notification.objects(
+        notificationID=preview.notificationID, isRead=False
+    ).first()
+    _publish_event(
+        realm,
+        recipient,
+        "notifications" if unread_preview else "notifications_reload",
+        personal=True,
+    )
+    _publish_event(realm, recipient, "community_admin_preview_changed", personal=True)
+
+
+def save_unread_preview(namespace, scope, recipient, inbox, build_preview):
+    slot_key = json.dumps([namespace, str(scope), str(recipient)], separators=(",", ":"))
+    slot_id = ObjectId(hashlib.sha256(slot_key.encode()).hexdigest()[:24])
+    while True:
+        previous = Notification.objects(id=slot_id).first()
+        previous_id = previous.notificationID if previous else None
+        cutoff = _timestamp()
+        unread = inbox().filter(isRead=False, date__date__lte=cutoff)
+        if not unread.first():
+            return None
+        count = unread.count()
+        if not count:
+            return None
+        preview = build_preview(count, cutoff)
         updates = {
             f"set__{field}": getattr(preview, field)
             for field in (
@@ -236,27 +260,11 @@ def _save_preview(realm, recipient):
         try:
             if not query.update_one(upsert=previous is None, **updates):
                 continue
-            break
+            preview.id = slot_id
+            return preview
         except NotUniqueError:
             # A competing writer won. Recount against its new logical revision.
             continue
-    Notification.objects(
-        type=ADMIN_ACTIVITY,
-        toUserID=str(recipient),
-        fromUserID=str(realm.entity_id),
-        id__ne=slot_id,
-    ).delete()
-    _reconcile_previews(realm, recipient)
-    unread_preview = Notification.objects(
-        notificationID=preview.notificationID, isRead=False
-    ).first()
-    _publish_event(
-        realm,
-        recipient,
-        "notifications" if unread_preview else "notifications_reload",
-        personal=True,
-    )
-    _publish_event(realm, recipient, "community_admin_preview_changed", personal=True)
 
 
 def notify_join_request(invite):

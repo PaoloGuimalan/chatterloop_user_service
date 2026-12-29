@@ -249,6 +249,8 @@ def transition_invite(*, actor, account=None, invite_id=None, invite_token=None,
             raise NotFound("Request not available")
         if invite.kind == "request" and realm.type in ("community", "conference"):
             InviteView()._add_member_if_missing(invite, actor)
+        elif realm.type == "event":
+            accept_side_effects(invite, target, handled_by=actor.pk)
         else:
             accept_side_effects(invite, target)
         invite.accepted_by_entity = actor
@@ -271,6 +273,12 @@ def transition_invite(*, actor, account=None, invite_id=None, invite_token=None,
         if realm.type == "community":
             from community.admin_notifications import settle_join_requests
             transaction.on_commit(lambda: settle_join_requests([str(invite.pk)]), robust=True)
+        if realm.type == "event":
+            from event.notifications import notify_request_decision, queue_request_settlement
+
+            queue_request_settlement(realm.pk, [invite.pk])
+            if status in ("accepted", "declined") and str(invite.target_entity_id) != str(actor.pk):
+                transaction.on_commit(lambda: notify_request_decision(realm.pk, invite.pk), robust=True)
         transaction.on_commit(lambda: view._notify_requests_changed(realm), robust=True)
         transaction.on_commit(lambda: view._notify_access_changed(invite.target_entity_id, realm), robust=True)
     return invite

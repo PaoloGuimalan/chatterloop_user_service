@@ -12,7 +12,7 @@ import django
 
 django.setup()
 
-from django.db import connection
+from django.db import connection, transaction
 from django.test import override_settings
 from rest_framework.test import APIRequestFactory, force_authenticate
 from bot.models import Bot
@@ -29,6 +29,7 @@ from community.admin_notifications import (
 from community.notifications import notification_description
 from community.tests.notification_memory import NotificationMemory
 from entity.models import Entity, EntityPermission, PermissionCatalogEntry, Role, RolePermission
+from maps.models import Place
 from newsfeed.models import Post, PostTag, Comment, Reaction, CommentReaction, Emoji
 from user.models import Account
 from user.ext_models.mongomodels import Notification, Content, DateInfo
@@ -40,6 +41,86 @@ def _role(name):
 
 
 class AdminNotificationTests(unittest.TestCase):
+    def test_event_join_decisions_notify_only_the_requester_once_after_commit(self):
+        from community.invite_review import transition_invite
+        from event.notifications import REQUEST_DECISION, notify_request_decision
+        from user_service.services.rabbitmq import Queues
+
+        self.realm.type = "event"
+        self.realm.save(update_fields=["type"])
+        event_type, _ = Type.objects.get_or_create(code="event")
+        for entry in PermissionCatalogEntry.objects.filter(code__in=("realm.request.approve", "realm.request.decline")):
+            entry.realm_types.add(event_type)
+        series = SimpleNamespace(
+            pk=self.realm.pk, realm=self.realm, access="private",
+            announcement_audience=None, title="Sunday coffee ride",
+        )
+        with patch("community.invite_review._invitable_event", return_value=series), patch(
+            "event.notifications._active_series", return_value=series,
+        ), patch("event.access.check_host_access", return_value=True), patch(
+            "community.invites.is_blocked", return_value=False,
+        ), patch("user_service.services.rabbitmq.RabbitMQClient.publish") as publish_push:
+            for action, outcome in (("reject", "declined"), ("approve", "approved")):
+                with self.subTest(action=action):
+                    request = Invite.objects.create(
+                        realm=self.realm, kind="request", target_entity=self.actor, created_by=self.actor,
+                    )
+                    with transaction.atomic():
+                        transition_invite(actor=self.admin, invite_id=request.pk, action=action)
+                        self.assertFalse(any(row.referenceID == str(request.pk) and row.type == REQUEST_DECISION
+                                             for row in self.memory.rows))
+
+                    notify_request_decision(series.pk, request.pk)
+                    decisions = [row for row in self.memory.rows
+                                 if row.referenceID == str(request.pk) and row.type == REQUEST_DECISION]
+                    self.assertEqual(len(decisions), 1)
+                    notice = decisions[0]
+                    self.assertEqual(notice.toUserID, self.actor.pk)
+                    self.assertEqual(notice.content.details, f"Your request to join Sunday coffee ride was {outcome}.")
+                    self.assertEqual({link["platform"]: link["route"] for link in notice.redirects},
+                                     dict.fromkeys(("web", "android", "ios"), "/events/club"))
+                    self.assertEqual(Member.objects.filter(realm=self.realm, entity=self.actor).exists(),
+                                     outcome == "approved")
+
+            request = Invite.objects.create(
+                realm=self.realm, kind="request", target_entity=self.actor, created_by=self.actor,
+            )
+            transition_invite(actor=self.actor, invite_id=request.pk, action="declined")
+            self.assertEqual(len([row for row in self.memory.rows if row.type == REQUEST_DECISION]), 2)
+            recipient_updates = [call for call in self.publish.call_args_list
+                                 if call.args[0] == f"events_{self.actor.pk}" and call.args[1]["event"] == "notifications"]
+            self.assertEqual(len(recipient_updates), 2)
+            self.assertEqual(publish_push.call_count, 2)
+            for call, outcome in zip(publish_push.call_args_list, ("declined", "approved"), strict=True):
+                queue, payload = call.args
+                self.assertEqual(queue, Queues.SEND_PUSH)
+                self.assertEqual(payload["entity_ids"], [self.actor.pk])
+                self.assertEqual(payload["data"]["route"], "/events/club")
+                self.assertIn(outcome, payload["data"]["body"])
+
+    def test_event_bell_combines_activity_and_acknowledges_only_the_displayed_rows(self):
+        from event.notifications import ADMIN_ACTIVITY, JOIN_REQUEST, UPDATED, acknowledge_activity, record_activity
+
+        series = SimpleNamespace(pk=self.realm.pk, realm=self.realm, access="private")
+        with patch("event.notifications._active_series", return_value=series), patch(
+            "event.notifications._managers", return_value=[self.admin.pk, self.actor.pk]
+        ), patch("event.notifications.RedisPubSubClient.publish_json"):
+            record_activity(series.pk, JOIN_REQUEST, self.invite.pk, self.actor.pk)
+            record_activity(series.pk, UPDATED, "event-edit", self.actor.pk)
+            record_activity(series.pk, UPDATED, "event-edit", self.actor.pk)
+            previews = [row for row in self.memory.rows if row.type == ADMIN_ACTIVITY]
+            self.assertEqual(len(previews), 1)
+            self.assertEqual(previews[0].toUserID, self.admin.pk)
+            self.assertIn("2 new activities", previews[0].content.details)
+            self.assertTrue(all(redirect["route"] == "/events/club?tab=notifications" for redirect in previews[0].redirects))
+            rows = [row for row in self.memory.rows if row.type in (JOIN_REQUEST, UPDATED)]
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(acknowledge_activity(series, self.admin, [rows[0].notificationID]))
+            self.assertFalse(previews[0].isRead)
+            self.assertIn("1 new activity", previews[0].content.details)
+            self.assertTrue(acknowledge_activity(series, self.admin, [rows[1].notificationID]))
+            self.assertTrue(previews[0].isRead)
+
     def test_reviewed_invite_retries_keep_one_notice_its_actions_and_read_state(self):
         from community.invites import notify_invitee
         from unittest.mock import Mock
@@ -85,6 +166,7 @@ class AdminNotificationTests(unittest.TestCase):
             Member,
             Invite,
             Approvals,
+            Place,
             Post,
             PostTag,
             Comment,
