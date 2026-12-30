@@ -9,8 +9,9 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from community.models import Realm
+from community.models import Member, Realm
 from entity.models import Entity
+from entity.roles import get_default_role
 from event.map_feed import event_pins
 from event.models import OccurrenceOverride, Series
 from event.presentation import occurrence_venue
@@ -18,6 +19,7 @@ from event.schedule import occurrence_for
 from event.serializers import SeriesInput
 from event.views import OccurrenceView
 from event.writes import venue_from_input
+from maps.item_views import ItemViewportView
 from maps.models import Item, Place
 from user.models import Account
 
@@ -34,10 +36,10 @@ class EventVenueTests(TestCase):
         cls.raw = Item.objects.create(entity=cls.actor, name="Trail stop", address="End of the footpath",
             latitude=14.7, longitude=121)
 
-    def series(self, **venue):
+    def series(self, *, starts_in=timedelta(minutes=30), **venue):
         realm = Realm.objects.create(entity=Entity.objects.create(type="realm"), type="event",
             name="Coffee ride", created_by=self.actor)
-        start = timezone.now() + timedelta(minutes=30)
+        start = timezone.now() + starts_in
         return Series.objects.create(realm=realm, host_entity=self.actor, title=realm.name,
             starts_at=start, ends_at=start + timedelta(hours=1), time_zone="UTC", **venue)
 
@@ -68,6 +70,59 @@ class EventVenueTests(TestCase):
         self.assertEqual(pin["map_item_ids"], {str(self.raw.pk)})
         self.assertNotIn("map_item_id", pin["events"][0]["venue"])
         self.assertEqual(event_pins(self.actor, {**bounds, "south": 14.65, "north": 14.75}), [])
+
+    def viewport(self, bounds, account=None):
+        account = account or self.account
+        request = APIRequestFactory().get("/items/viewport/", {**bounds, "zoom": 17, "include_events": "true"})
+        force_authenticate(request, user=account)
+        request.entity = account.entity
+        with patch("event.feature.enabled", return_value=True):
+            result = ItemViewportView.as_view()(request)
+        self.assertEqual(result.status_code, 200, result.data)
+        return result.data
+
+    def test_main_bookmark_keeps_tomorrows_event_marker_when_panning(self):
+        Item.objects.filter(pk=self.linked.pk).update(priority=Item.Priority.MAIN)
+        event = self.series(starts_in=timedelta(days=1), repeat_frequency="daily",
+            **venue_from_input({"map_item_id": self.linked.pk}, self.actor))
+        local = {"west": 120.9, "east": 121.1, "south": 14.5, "north": 14.65}
+        distant = {**local, "west": 122, "east": 123}
+
+        for bounds in (local, distant):
+            with self.subTest(bounds=bounds):
+                result = self.viewport(bounds)
+                pin, = result["event_pins"]
+                self.assertEqual(pin["id"], str(self.place.pk))
+                self.assertEqual((pin["effective_priority"], pin["marker_badge"], pin["opacity"]), ("main", "clock", 0.75))
+                self.assertEqual(pin["events"][0]["effective_priority"], "high")
+                self.assertEqual(result["places"], [])
+                self.assertNotIn(str(self.linked.pk), [item["id"] for item in result["items"]])
+
+        other_actor = Entity.objects.create(type="user")
+        other = Account.objects.create(entity=other_actor, username="venue-attendee", email="attendee@example.com")
+        Member.objects.create(entity=other_actor, realm=event.realm, added_by=self.actor,
+            role=get_default_role("member", realm=event.realm))
+        self.assertEqual(self.viewport(distant, other)["event_pins"], [])
+        attendee_pin, = self.viewport(local, other)["event_pins"]
+        self.assertEqual(attendee_pin["effective_priority"], "high")
+
+        Series.objects.filter(pk=event.pk).update(canceled_at=timezone.now())
+        result = self.viewport(distant)
+        self.assertEqual(result["event_pins"], [])
+        self.assertIn(str(self.linked.pk), [item["id"] for item in result["items"]])
+
+    def test_main_dropped_pin_matches_occurrence_venue_by_rounded_coordinates(self):
+        Item.objects.filter(pk=self.raw.pk).update(priority=Item.Priority.MAIN)
+        event = self.series(starts_in=timedelta(days=1), repeat_frequency="daily")
+        OccurrenceOverride.objects.create(series=event, original_local_date=event.starts_at.date(),
+            override_venue=True, pin_latitude_override=self.raw.latitude + 0.0000001,
+            pin_longitude_override=self.raw.longitude)
+
+        distant = {"west": 122, "east": 123, "south": 14.6, "north": 14.8}
+        result = self.viewport(distant)
+        pin, = result["event_pins"]
+        self.assertEqual(pin["effective_priority"], "main")
+        self.assertEqual(result["items"], [])
 
     def test_changing_instructions_keeps_links_on_series_and_occurrence(self):
         event = self.series(**venue_from_input({"map_item_id": self.linked.pk}, self.actor), repeat_frequency="daily")
