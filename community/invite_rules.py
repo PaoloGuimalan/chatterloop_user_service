@@ -138,7 +138,7 @@ def invite_notification_ux(token, realm_type=None, realm_slug=None):
     redirects = [
         {
             "platform": platform,
-            "type": "invite",
+            "type": "event" if realm_type == "event" else "invite",
             "route": invite_route(token, realm_type, realm_slug, platform),
         }
         for platform in PLATFORMS

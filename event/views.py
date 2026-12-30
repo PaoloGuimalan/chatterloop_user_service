@@ -322,10 +322,10 @@ class ParticipationView(EventAPI):
     def post(self, request, event_id):
         actor = request.entity
         series = self.series(request, event_id, write=True)
-        joined, manager = event_access(series, actor)
+        joined, _ = event_access(series, actor)
         action = request.data.get("action")
         if action == "leave":
-            if manager:
+            if str(actor.pk) == str(series.realm.created_by_id):
                 raise ValidationError("The organizer cannot leave their own event.")
             memberships(actor).filter(realm_id=series.pk).delete()
             pending = Invite.objects.filter(realm_id=series.pk, kind="request", status="pending", target_entity=actor)
@@ -413,7 +413,36 @@ class EventMembersView(EventAPI):
                     | Q(entity__realms__name__icontains=search) | Q(entity__bots__name__icontains=search))
         pager = EventPagination()
         page = pager.paginate_queryset(members.order_by(F("date_joined").desc(nulls_last=True), "pk"), request, view=self)
-        return pager.get_paginated_response(RealmMemberSerializer(page, many=True).data)
+        rows = RealmMemberSerializer(page, many=True).data
+        _, manager = event_access(series, request.entity)
+        for row, member in zip(rows, page):
+            row["can_remove"] = manager and _removable_event_member(series, request.entity, member)
+        return pager.get_paginated_response(rows)
+
+
+class EventMemberView(EventAPI):
+    @transaction.atomic
+    def delete(self, request, event_id, member_id):
+        series = self.series(request, event_id, write=True)
+        require_management(series, request.entity)
+        member = Member.objects.select_for_update(of=("self",)).select_related("role").filter(
+            pk=member_id, realm_id=series.pk, role__realm_id=series.pk,
+        ).first()
+        if member is not None:
+            if not _removable_event_member(series, request.entity, member):
+                raise PermissionDenied("You cannot remove this event member.")
+            member.delete()
+        return Response(status=204)
+
+
+def _removable_event_member(series, actor, member):
+    organizer = str(series.realm.created_by_id)
+    actor_id, member_id = str(actor.pk), str(member.entity_id)
+    return member_id not in (actor_id, organizer) and not (
+        member.role.is_default and (member.role.code == "owner" or (
+            member.role.code == "admin" and actor_id != organizer
+        ))
+    )
 
 
 class EventNotificationsView(EventAPI):

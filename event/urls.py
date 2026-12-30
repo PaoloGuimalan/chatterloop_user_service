@@ -10,6 +10,7 @@ urlpatterns = [
     path("<str:event_id>/", views.SeriesView.as_view(), name="series"),
     path("<str:event_id>/participation/", views.ParticipationView.as_view(), name="participation"),
     path("<str:event_id>/members/", views.EventMembersView.as_view(), name="members"),
+    path("<str:event_id>/members/<str:member_id>/", views.EventMemberView.as_view(), name="remove-member"),
     path("<str:event_id>/notifications/", views.EventNotificationsView.as_view(), name="notifications"),
     path("<str:event_id>/invites/", views.EventInvitesView.as_view(), name="invites"),
     path("<str:event_id>/invites/<str:invite_id>/", views.InviteDecisionView.as_view(), name="invite-decision"),

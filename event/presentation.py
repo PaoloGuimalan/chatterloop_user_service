@@ -89,6 +89,7 @@ def event_data(series, actor, occurrence=None, *, access=None, at=None, include_
         "invite_id": str(invite.pk) if attendance in ("invited", "request_pending") else None,
         "can_join": not joined and attendance != "invited" and not canceled and status != "ended" and series.access == Series.Access.PUBLIC,
         "can_request": not joined and attendance not in ("invited", "request_pending") and not canceled and status != "ended" and series.access == Series.Access.PRIVATE,
+        "can_leave": joined and str(actor.pk) != str(series.realm.created_by_id),
         "starts_at": starts_at, "ends_at": ends_at, "time_zone": occurrence.time_zone if occurrence else series.time_zone,
         "repeat_frequency": series.repeat_frequency, "repeat_weekdays": series.repeat_weekdays,
         "meeting_format": series.meeting_format if series.access != Series.Access.ONLY_ME else None,

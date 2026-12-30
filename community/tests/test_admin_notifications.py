@@ -41,6 +41,48 @@ def _role(name):
 
 
 class AdminNotificationTests(unittest.TestCase):
+    def test_event_managers_can_remove_an_attendee_but_not_the_organizer(self):
+        from event.views import EventMemberView, EventMembersView, ParticipationView
+
+        self.realm.type = "event"
+        self.realm.save(update_fields=["type"])
+        can_view = create_permission(code="realm.member.view", scope="realm", realm_types=["event"])
+        _role("admin").permissions.add(can_view)
+        _role("member").permissions.add(can_view)
+        manager = Member.objects.get(realm=self.realm, entity=self.admin)
+        attendee = Member.objects.create(
+            realm=self.realm, entity=self.actor, added_by=self.admin, role=_role("member"),
+        )
+        series = SimpleNamespace(pk=self.realm.pk, realm=self.realm, access="private", announcement_audience=None)
+        request_factory = APIRequestFactory()
+
+        def request_for(request, actor):
+            request.entity = actor
+            force_authenticate(request, user=SimpleNamespace(is_authenticated=True))
+            return request
+
+        with patch("event.views.enabled", return_value=True), patch("event.views.EventAPI.series", return_value=series), patch(
+            "event.access.check_host_access", return_value=True,
+        ):
+            response = EventMembersView.as_view()(request_for(request_factory.get("/"), self.admin), event_id=series.pk)
+            members = {str(item["member_id"]): item["can_remove"] for item in response.data["results"]}
+            self.assertEqual(members, {str(manager.pk): False, str(attendee.pk): True})
+
+            def remove(actor, target):
+                return EventMemberView.as_view()(request_for(request_factory.delete("/"), actor),
+                    event_id=series.pk, member_id=target.pk)
+
+            self.assertEqual(remove(self.actor, manager).status_code, 403)
+            self.assertEqual(remove(self.admin, manager).status_code, 403)
+            self.assertEqual(remove(self.admin, attendee).status_code, 204)
+            self.assertEqual(remove(self.admin, attendee).status_code, 204)
+            self.assertFalse(Member.objects.filter(pk=attendee.pk).exists())
+
+            Member.objects.create(realm=self.realm, entity=self.actor, added_by=self.admin, role=_role("admin"))
+            leave = request_for(request_factory.post("/", {"action": "leave"}, format="json"), self.actor)
+            self.assertEqual(ParticipationView.as_view()(leave, event_id=series.pk).status_code, 200)
+            self.assertFalse(Member.objects.filter(realm=self.realm, entity=self.actor).exists())
+
     def test_event_join_decisions_notify_only_the_requester_once_after_commit(self):
         from community.invite_review import transition_invite
         from event.notifications import REQUEST_DECISION, notify_request_decision
