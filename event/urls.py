@@ -7,6 +7,7 @@ urlpatterns = [
     path("", views.CalendarView.as_view(), name="calendar"),
     path("hosts/", views.HostView.as_view(), name="hosts"),
     path("time-zone/", views.TimeZoneView.as_view(), name="time-zone"),
+    path("profiles/<str:entity_id>/", views.ProfileEventsView.as_view(), name="profile-events"),
     path("<str:event_id>/", views.SeriesView.as_view(), name="series"),
     path("<str:event_id>/participation/", views.ParticipationView.as_view(), name="participation"),
     path("<str:event_id>/members/", views.EventMembersView.as_view(), name="members"),

@@ -18,11 +18,14 @@ from community.invite_review import transition_invite
 from community.invite_rules import InviteError
 from community.invites import create_invite
 from community.models import Invite, Member, Realm
+from community.posts import can_read_community
 from community.serializers import InviteSerializer, RealmMemberSerializer
 from entity.models import EntityPermission, PermissionCatalogEntry, RolePermission
 from entity.permissions import Permission
+from entity.services.blocking import is_blocked
+from entity.services.follows import get_profile_relationship_state
 from entity.services.permission_resolver import has_active_permission
-from event.access import HOST_TYPES, can_create_for, event_access, memberships, require_management, visible_series
+from event.access import HOST_TYPES, can_create_for, event_access, host_scope, memberships, require_management, visible_series
 from event.announcements import enqueue_announcement, refresh_group_announcement, set_announcement
 from event.feature import enabled
 from event.models import OccurrenceOverride, Series
@@ -34,6 +37,7 @@ from event.schedule import in_range, is_slot, next_occurrence, occurrence_for
 from event.serializers import OccurrenceInput, SeriesInput, TimeZoneQuery, absolute_range
 from event.venues import venue_overrides
 from event.writes import configure_conference, create_series, reminder_pointer, venue_from_input, zone_for
+from user.models import Account
 
 
 class EventPagination(PageNumberPagination):
@@ -87,6 +91,78 @@ class CalendarRange(serializers.Serializer):
         if not timedelta(0) < span <= timedelta(days=93):
             raise ValidationError("Choose a calendar range of up to 93 days.")
         return values
+
+
+class ProfileEventsView(EventAPI):
+    def get(self, request, entity_id):
+        scope = serializers.ChoiceField(choices=("all", "hosted", "joined")).run_validation(
+            request.query_params.get("scope", "all"),
+        )
+        actor = request.entity
+        owner = self.profile_owner(entity_id, actor)
+        hosted = Q(host_entity_id=entity_id)
+        joined = Q(realm_id__in=memberships(entity_id).values("realm_id"))
+        relation = {"hosted": hosted, "joined": joined & ~hosted, "all": hosted | joined}[scope]
+        at = timezone.now()
+        rows = Series.objects.filter(
+            relation,
+            realm_id__in=active_realms(Realm.objects.filter(type="event")).values("pk"),
+            canceled_at__isnull=True,
+        ).filter(
+            Q(ends_at__gt=at) | ~Q(repeat_frequency=Series.Repeat.NONE)
+            | Q(Exists(OccurrenceOverride.objects.filter(series_id=OuterRef("realm_id"), ends_at_override__gt=at))),
+        )
+
+        upcoming = []
+        for series in rows.select_related("realm__parent", "place", "map_item").prefetch_related(venue_overrides()):
+            try:
+                attendee, manager = event_access(series, actor)
+            except Http404:
+                continue
+            occurrence = next_occurrence(series, at, overrides=series.overrides.all())
+            if occurrence is not None:
+                upcoming.append((occurrence, series, attendee or manager or series.access == Series.Access.PUBLIC))
+
+        upcoming.sort(key=lambda entry: (entry[0].starts_at, str(entry[1].pk), entry[0].slot))
+        paginator = EventPagination()
+        results = []
+        for occurrence, series, can_see_venue in paginator.paginate_queryset(upcoming, request):
+            override = occurrence.override
+            venue = occurrence_venue(series, occurrence) if can_see_venue else None
+            results.append({
+                "id": str(series.pk),
+                "occurrence_id": occurrence.slot.isoformat(),
+                "title": override.title_override if override and override.title_override is not None else series.title,
+                "starts_at": occurrence.starts_at,
+                "ends_at": occurrence.ends_at,
+                "access": series.access,
+                "venue_label": venue["label"] if venue else None,
+                "relation": "hosted" if str(series.host_entity_id) == entity_id else "joined",
+            })
+        response = paginator.get_paginated_response(results)
+        response.data["owner"] = owner
+        return response
+
+    @staticmethod
+    def profile_owner(entity_id, actor):
+        if len(entity_id) > 40 or is_blocked(actor, entity_id):
+            raise Http404("Profile unavailable.")
+        account = Account.objects.select_related("entity").filter(
+            entity_id=entity_id, is_active=True, is_verified=True, user_type="user",
+        ).first()
+        if account:
+            if account.is_private and not get_profile_relationship_state(actor, account.entity)["can_view"]:
+                raise Http404("Profile unavailable.")
+            return {"id": entity_id, "type": "user", "handle": account.username, "profile": account.profile,
+                    "name": " ".join(filter(None, (account.first_name, account.last_name))) or account.username}
+        realm = active_realms(Realm.objects.filter(entity_id=entity_id, type__in=("page", "community"))).first()
+        if not realm:
+            raise Http404("Profile unavailable.")
+        can_read = can_read_community(realm, actor) if realm.type == "community" else host_scope(realm, actor)
+        if not can_read and str(actor.pk) != entity_id:
+            raise Http404("Profile unavailable.")
+        return {"id": entity_id, "type": realm.type, "handle": realm.slug or str(realm.pk),
+                "name": realm.name, "profile": realm.profile}
 
 
 class CalendarView(EventAPI):
