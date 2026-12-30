@@ -13,6 +13,7 @@ from entity.roles import get_default_role
 from event.access import can_create_for
 from event.models import Series
 from event.schedule import next_occurrence
+from event.venues import venue_coordinates
 from maps.item_access import ItemAccess
 from maps.places import resolve_place
 
@@ -24,9 +25,7 @@ def timezone_finder():
 
 
 def zone_for(venue, meeting_format, fallback):
-    place = venue["place"]
-    lat = place.latitude if place else venue["pin_latitude"]
-    lng = place.longitude if place else venue["pin_longitude"]
+    lat, lng = venue_coordinates(venue)
     zone = timezone_finder().timezone_at_land(lat=lat, lng=lng) if lat is not None and meeting_format != "online" else None
     zone = zone or fallback
     if not zone:
@@ -38,7 +37,7 @@ def zone_for(venue, meeting_format, fallback):
 
 
 def venue_from_input(data, actor):
-    values = dict(place=None, pin_latitude=None, pin_longitude=None, venue_label="", venue_address="", venue_instructions="")
+    values = dict(place=None, map_item=None, pin_latitude=None, pin_longitude=None, venue_label="", venue_address="", venue_instructions="")
     if data is None:
         return values
     place_id = data.get("place_id")
@@ -51,9 +50,7 @@ def venue_from_input(data, actor):
         item = ItemAccess(actor).visible_items().filter(pk=bookmark_id).first()
         if not item:
             raise ValidationError({"venue": "This saved item is unavailable."})
-        values.update(place=item.place, venue_label=item.name, venue_address=item.address)
-        if not item.place_id:
-            values.update(pin_latitude=item.latitude, pin_longitude=item.longitude)
+        values.update(place=item.place, map_item=item)
     elif place_id or token:
         values["place"] = resolve_place(place_id=place_id, place_token=token)
     elif lat is not None:

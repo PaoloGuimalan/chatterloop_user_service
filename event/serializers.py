@@ -6,6 +6,7 @@ from django.utils.dateparse import parse_datetime
 from rest_framework import serializers
 
 from event.models import Series
+from event.venues import venue_fields
 from event.writes import venue_from_input, zone_for
 
 
@@ -110,9 +111,13 @@ class SeriesInput(serializers.Serializer):
             attrs["external_meeting_url"] = None
         if attrs.get("conference") == "attach" and not attrs.get("conference_id"):
             raise serializers.ValidationError({"conference_id": "Choose a conference."})
-        venue = dict(place=series.place, pin_latitude=series.pin_latitude, pin_longitude=series.pin_longitude) if series else {}
-        if "venue" in attrs or not series:
-            venue = venue_from_input(attrs.pop("venue", None), self.context["actor"])
+        venue = venue_fields(series) if series else {}
+        has_venue_input = "venue" in attrs
+        venue_input = attrs.pop("venue", None)
+        if series and venue_input is not None and venue_input.keys() == {"instructions"}:
+            attrs["venue_instructions"] = venue_input["instructions"]
+        elif has_venue_input or not series:
+            venue = venue_from_input(venue_input, self.context["actor"])
             attrs.update(venue)
         fallback = attrs.pop("device_time_zone", series.time_zone if series else None)
         if not series or any(key in attrs for key in ("place", "meeting_format", "starts_local", "ends_local")):

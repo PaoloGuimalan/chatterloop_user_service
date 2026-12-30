@@ -95,7 +95,7 @@ def visible_series(actor):
         | Q(involved_entity=actor, action_by_id=OuterRef("host_entity_id")),
         status=True,
     )
-    return (Series.objects.select_related("realm__parent", "host_entity", "place")
+    return (Series.objects.select_related("realm__parent", "host_entity", "place", "map_item")
         .filter(realm_id__in=active_realms(Realm.objects.filter(type="event")).values("pk"))
         .annotate(
             joined_event=Exists(member.filter(realm_id=OuterRef("realm_id"))),

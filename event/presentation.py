@@ -6,26 +6,24 @@ from community.models import Invite
 from event.access import event_access
 from event.models import Series
 from event.schedule import occurrence_for
+from event.venues import venue_coordinates, venue_fields
 from maps.places import place_data
 
 
-def occurrence_venue(series, occurrence=None):
-    override = occurrence.override if occurrence else None
-    if override and override.override_venue:
-        place = override.place_override
-        lat, lng = override.pin_latitude_override, override.pin_longitude_override
-        label, address, instructions = override.venue_label_override, override.venue_address_override, override.venue_instructions_override
-    else:
-        place = series.place
-        lat, lng = series.pin_latitude, series.pin_longitude
-        label, address, instructions = series.venue_label, series.venue_address, series.venue_instructions
-    if place:
-        lat, lng = place.latitude, place.longitude
-        label, address = label or place.name, address or place.address
+def occurrence_venue(series, occurrence=None, *, include_map_item=False):
+    fields = venue_fields(series, occurrence.override if occurrence else None)
+    place, item = fields["place"], fields["map_item"]
+    lat, lng = venue_coordinates(fields)
     if lat is None:
         return None
-    return {"place_id": str(place.pk) if place else None, "place": place_data(place) if place else None,
-        "latitude": lat, "longitude": lng, "label": label, "address": address, "instructions": instructions}
+    label = fields["venue_label"] or (item.name if item else "") or (place.name if place else "")
+    address = fields["venue_address"] or (item.address if item else "") or (place.address if place else "")
+    venue = {"place_id": str(place.pk) if place else None, "place": place_data(place) if place else None,
+        "latitude": lat, "longitude": lng, "label": label, "address": address,
+        "instructions": fields["venue_instructions"]}
+    if include_map_item and item and (not place or item.place_id == place.pk):
+        venue["map_item_id"] = str(item.pk)
+    return venue
 
 
 def event_host(series):

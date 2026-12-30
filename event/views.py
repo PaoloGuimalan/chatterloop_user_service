@@ -32,6 +32,7 @@ from event.notifications import (
 from event.presentation import conference_data, event_data, occurrence_venue, series_edit_data
 from event.schedule import in_range, is_slot, next_occurrence, occurrence_for
 from event.serializers import OccurrenceInput, SeriesInput, TimeZoneQuery, absolute_range
+from event.venues import venue_overrides
 from event.writes import configure_conference, create_series, reminder_pointer, venue_from_input, zone_for
 
 
@@ -55,16 +56,16 @@ class EventAPI(APIView):
         return response
 
     def series(self, request, event_id, *, write=False):
-        series = get_object_or_404(Series.objects.select_related("realm__parent", "place"), pk=event_id)
+        series = get_object_or_404(Series.objects.select_related("realm__parent", "place", "map_item"), pk=event_id)
         if write:
             lock_realm_mutation(series.realm, request.entity)
-            series = Series.objects.select_for_update(of=("self",)).select_related("realm__parent", "place").get(pk=event_id)
+            series = Series.objects.select_for_update(of=("self",)).select_related("realm__parent", "place", "map_item").get(pk=event_id)
         event_access(series, request.entity)
         return series
 
 
 def slot_data(series, slot=None):
-    overrides = series.overrides.select_related("place_override")
+    overrides = series.overrides.select_related("place_override", "map_item_override")
     if slot:
         override = overrides.filter(original_local_date=slot).first()
         item = occurrence_for(series, slot, override)
@@ -94,7 +95,7 @@ class CalendarView(EventAPI):
         query.is_valid(raise_exception=True)
         values = query.validated_data
         actor = request.entity
-        rows = visible_series(actor).prefetch_related("overrides__place_override")
+        rows = visible_series(actor).prefetch_related(venue_overrides())
         scope = values["scope"]
         if scope == "hosted":
             rows = rows.filter(Q(realm__created_by=actor) | Q(host_entity=actor))
@@ -270,7 +271,7 @@ class OccurrenceView(EventAPI):
         if series.canceled_at or series.repeat_frequency == "none":
             raise ValidationError("Only dates on an active recurring event can be edited here.")
         day = parse_slot(slot)
-        existing = series.overrides.filter(original_local_date=day).first()
+        existing = series.overrides.select_related("place_override", "map_item_override").filter(original_local_date=day).first()
         if not existing and not is_slot(series, day):
             raise Http404("Occurrence unavailable.")
         form = OccurrenceInput(data=request.data)
@@ -280,17 +281,22 @@ class OccurrenceView(EventAPI):
             raise ValidationError("Provide an occurrence change.")
         override = existing or OccurrenceOverride(series=series, original_local_date=day)
         current = occurrence_for(series, day, existing)
+        previous_fields = occurrence_fields(series, current)
         for field in ("title", "description"):
             if field in values:
                 setattr(override, f"{field}_override", values[field])
         if "canceled" in values:
             override.canceled_at = timezone.now() if values["canceled"] else None
         if "venue" in values:
-            override.override_venue = True
-            venue = venue_from_input(values["venue"], request.entity)
-            for field, value in venue.items():
-                setattr(override, f"{field}_override", value)
-            override.time_zone_override = zone_for(venue, series.meeting_format, series.time_zone).key
+            venue_input = values["venue"]
+            if venue_input is not None and venue_input.keys() == {"instructions"}:
+                override.venue_instructions_override = venue_input["instructions"]
+            else:
+                override.override_venue = True
+                venue = venue_from_input(venue_input, request.entity)
+                for field, value in venue.items():
+                    setattr(override, f"{field}_override", value)
+                override.time_zone_override = zone_for(venue, series.meeting_format, series.time_zone).key
         if "starts_local" in values or "ends_local" in values:
             zone = zone_for({"place": None, "pin_latitude": None, "pin_longitude": None}, None,
                 override.time_zone_override or series.time_zone)
@@ -301,7 +307,7 @@ class OccurrenceView(EventAPI):
         if {"starts_local", "ends_local", "canceled"} & values.keys():
             reminder_pointer(series, timezone.now())
             series.save(update_fields=["next_reminder_at", "next_reminder_slot"])
-        if occurrence_fields(series, current) != occurrence_fields(series, updated):
+        if previous_fields != occurrence_fields(series, updated):
             series.save(update_fields=["updated_at"])
             refresh_group_announcement(series)
             queue_activity(series.pk, UPDATED, f"{series.pk}:{series.updated_at.isoformat()}", request.entity.pk,

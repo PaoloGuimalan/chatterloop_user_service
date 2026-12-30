@@ -130,10 +130,11 @@ class ItemViewportView(ItemAPIView):
             if pins:
                 covered_places = {pin["place_id"] for pin in pins if pin["place_id"]}
                 covered_points = {point_key(pin["latitude"], pin["longitude"]) for pin in pins}
+                covered_items = {item_id for pin in pins for item_id in pin.pop("map_item_ids", ())}
                 content["places"] = [place for place in content["places"]
                     if str(place["place_id"]) not in covered_places
                     and point_key(place["latitude"], place["longitude"]) not in covered_points]
-                rows = [item for item in rows if str(item.place_id) not in covered_places
+                rows = [item for item in rows if str(item.pk) not in covered_items and str(item.place_id) not in covered_places
                     and point_key(item.latitude, item.longitude) not in covered_points]
         if owner is None:
             rows = list(one_bookmark_per_place(rows, access.actor))

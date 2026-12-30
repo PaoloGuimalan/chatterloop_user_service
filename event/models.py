@@ -34,6 +34,8 @@ class Series(models.Model):
     repeat_frequency = models.CharField(max_length=8, choices=Repeat.choices, default=Repeat.NONE)
     repeat_weekdays = models.JSONField(default=list, blank=True)
     place = models.ForeignKey("maps.Place", null=True, blank=True, on_delete=models.PROTECT, related_name="events")
+    # The map_item deletion trigger preserves the last venue for ORM and SQL deletes.
+    map_item = models.ForeignKey("maps.Item", null=True, blank=True, on_delete=models.DO_NOTHING, related_name="events")
     pin_latitude = models.FloatField(null=True, blank=True)
     pin_longitude = models.FloatField(null=True, blank=True)
     venue_label = models.CharField(max_length=250, blank=True, default="")
@@ -63,7 +65,7 @@ class Series(models.Model):
             models.CheckConstraint(condition=Q(access__in=("public", "private", "only_me")), name="event_known_access"),
             models.CheckConstraint(condition=Q(repeat_frequency__in=("none", "daily", "weekly")), name="event_known_frequency"),
             models.CheckConstraint(condition=Q(pin_latitude__isnull=True, pin_longitude__isnull=True) | Q(
-                place__isnull=True, pin_latitude__isnull=False, pin_longitude__isnull=False,
+                place__isnull=True, map_item__isnull=True, pin_latitude__isnull=False, pin_longitude__isnull=False,
                 pin_latitude__range=(-90, 90), pin_longitude__range=(-180, 180),
             ), name="event_valid_venue"),
             models.CheckConstraint(condition=Q(next_reminder_at__isnull=True, next_reminder_slot__isnull=True)
@@ -82,6 +84,7 @@ class OccurrenceOverride(models.Model):
     description_override = models.TextField(null=True, blank=True)
     override_venue = models.BooleanField(default=False)
     place_override = models.ForeignKey("maps.Place", null=True, blank=True, on_delete=models.PROTECT, related_name="event_overrides")
+    map_item_override = models.ForeignKey("maps.Item", null=True, blank=True, on_delete=models.DO_NOTHING, related_name="event_overrides")
     pin_latitude_override = models.FloatField(null=True, blank=True)
     pin_longitude_override = models.FloatField(null=True, blank=True)
     venue_label_override = models.CharField(max_length=250, null=True, blank=True)
@@ -99,7 +102,8 @@ class OccurrenceOverride(models.Model):
                 starts_at_override__isnull=False, ends_at_override__isnull=False, ends_at_override__gt=F("starts_at_override"),
             ), name="event_valid_override_time"),
             models.CheckConstraint(condition=Q(pin_latitude_override__isnull=True, pin_longitude_override__isnull=True) | Q(
-                place_override__isnull=True, pin_latitude_override__isnull=False, pin_longitude_override__isnull=False,
+                place_override__isnull=True, map_item_override__isnull=True,
+                pin_latitude_override__isnull=False, pin_longitude_override__isnull=False,
                 pin_latitude_override__range=(-90, 90), pin_longitude_override__range=(-180, 180),
             ), name="event_valid_override_venue"),
         ]

@@ -8,6 +8,7 @@ from event.access import event_access, visible_series
 from event.models import Series
 from event.presentation import event_data, occurrence_venue
 from event.schedule import next_occurrence
+from event.venues import venue_overrides
 from maps.item_viewport import _project_latitude
 
 
@@ -26,19 +27,28 @@ def event_pins(actor, bounds, owner=None):
     rows = visible_series(actor).filter(canceled_at__isnull=True)
     if owner:
         rows = rows.filter(host_entity=owner)
-    rows = rows.filter(Q(place__isnull=False) | Q(pin_latitude__isnull=False) |
-        Q(overrides__place_override__isnull=False) | Q(overrides__pin_latitude_override__isnull=False)).distinct()
+    occurrence_venue_present = Q(overrides__override_venue=True) & (
+        Q(overrides__place_override__isnull=False) | Q(overrides__map_item_override__isnull=False)
+        | Q(overrides__pin_latitude_override__isnull=False)
+    )
+    has_venue = Q(place__isnull=False) | Q(map_item__isnull=False) | Q(pin_latitude__isnull=False) | occurrence_venue_present
     west, east = bounds["west"], bounds["east"]
     spatial = Q()
-    for lat, lng in (("place__latitude", "place__longitude"), ("pin_latitude", "pin_longitude"),
-        ("overrides__place_override__latitude", "overrides__place_override__longitude"),
-        ("overrides__pin_latitude_override", "overrides__pin_longitude_override")):
+    for source, lat, lng in (
+        (Q(), "place__latitude", "place__longitude"),
+        (Q(), "pin_latitude", "pin_longitude"),
+        (Q(place__isnull=True), "map_item__latitude", "map_item__longitude"),
+        (Q(overrides__override_venue=True), "overrides__place_override__latitude", "overrides__place_override__longitude"),
+        (Q(overrides__override_venue=True), "overrides__pin_latitude_override", "overrides__pin_longitude_override"),
+        (Q(overrides__override_venue=True, overrides__place_override__isnull=True),
+            "overrides__map_item_override__latitude", "overrides__map_item_override__longitude"),
+    ):
         longitude = Q(**{f"{lng}__range": (west, east)}) if west <= east else (
             Q(**{f"{lng}__gte": west}) | Q(**{f"{lng}__lte": east}))
-        spatial |= Q(**{f"{lat}__range": (bounds["south"], bounds["north"])}) & longitude
-    rows = rows.filter(spatial | Q(joined_event=True))
+        spatial |= source & Q(**{f"{lat}__range": (bounds["south"], bounds["north"])}) & longitude
+    rows = rows.filter(spatial | (Q(joined_event=True) & has_venue)).distinct()
     groups = {}
-    for series in rows.prefetch_related("overrides__place_override"):
+    for series in rows.prefetch_related(venue_overrides()):
         try:
             access = event_access(series, actor)
         except Http404:
@@ -46,7 +56,7 @@ def event_pins(actor, bounds, owner=None):
         if series.access != Series.Access.PUBLIC and not any(access):
             continue
         item = next_occurrence(series, now, overrides=series.overrides.all())
-        if not item or not (venue := occurrence_venue(series, item)):
+        if not item or not (venue := occurrence_venue(series, item, include_map_item=True)):
             continue
         lat, lng = venue["latitude"], venue["longitude"]
         in_view = intersects(bounds, lat, lng)
@@ -59,8 +69,10 @@ def event_pins(actor, bounds, owner=None):
             marker_badge="play" if item.starts_at <= now else "clock")
         key = venue["place_id"] or f"pin:{lat:.6f},{lng:.6f}"
         group = groups.setdefault(key, {"id": key, "place_id": venue["place_id"],
-            "latitude": lat, "longitude": lng, "in_view": in_view, "events": []})
+            "latitude": lat, "longitude": lng, "in_view": in_view, "events": [], "map_item_ids": set()})
         group["events"].append(event)
+        if map_item_id := venue.get("map_item_id"):
+            group["map_item_ids"].add(map_item_id)
 
     for group in groups.values():
         group["events"].sort(key=lambda e: (

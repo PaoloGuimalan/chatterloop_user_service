@@ -38,7 +38,8 @@ class EventRangeTests(SimpleTestCase):
 
     def test_partial_edit_compares_with_stored_endpoint_in_event_zone(self):
         series = SimpleNamespace(access="public", repeat_frequency="none", repeat_weekdays=[],
-            place=None, pin_latitude=None, pin_longitude=None, meeting_format=None,
+            place=None, map_item=None, pin_latitude=None, pin_longitude=None, meeting_format=None,
+            venue_label="", venue_address="", venue_instructions="",
             time_zone="Asia/Manila", starts_at=datetime(2027, 1, 1, 4, tzinfo=UTC),
             ends_at=datetime(2027, 1, 1, 6, tzinfo=UTC))
         form = SeriesInput(instance=series, data={"ends_local": "2027-01-01T10:00"}, partial=True)
