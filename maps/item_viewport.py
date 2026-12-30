@@ -17,6 +17,10 @@ MAX_VIEWPORT_ITEMS = 100
 _MERCATOR_LATITUDE = 85.05112878
 
 
+def point_key(latitude, longitude):
+    return round(latitude, 6), round(longitude, 6)
+
+
 def _project_latitude(latitude):
     clamped = min(_MERCATOR_LATITUDE, max(-_MERCATOR_LATITUDE, latitude))
     return math.degrees(math.asinh(math.tan(math.radians(clamped))))

@@ -11,8 +11,10 @@ from event.writes import venue_from_input, zone_for
 
 class WallTime(serializers.Field):
     def to_internal_value(self, value):
+        if not isinstance(value, str) or value[10:11] not in ("T", " "):
+            raise serializers.ValidationError("Use a local ISO date and time without an offset.")
         try:
-            parsed = parse_datetime(value) if isinstance(value, str) else None
+            parsed = parse_datetime(value)
         except ValueError:
             parsed = None
         if parsed is None or parsed.tzinfo is not None:
@@ -49,17 +51,23 @@ class TimeZoneQuery(CoordinatesInput):
 
 
 def absolute_range(start, end, zone):
-    def convert(value):
-        if value.tzinfo:
-            return value
-        instant = value.replace(tzinfo=zone).astimezone(UTC)
-        if instant.astimezone(zone).replace(tzinfo=None) != value:
-            raise serializers.ValidationError("Choose a valid local time outside the daylight-saving gap.")
+    def convert(value, field):
+        try:
+            if value.tzinfo:
+                return value.astimezone(UTC)
+            instant = value.replace(tzinfo=zone).astimezone(UTC)
+            local = instant.astimezone(zone).replace(tzinfo=None)
+        except OverflowError as exc:
+            raise serializers.ValidationError({field: "Choose a date within the supported calendar range."}) from exc
+        if local != value:
+            raise serializers.ValidationError({field: "Choose a time outside the daylight-saving gap."})
         return instant
 
-    start, end = convert(start), convert(end)
-    if end <= start or end - start > timedelta(days=366):
-        raise serializers.ValidationError("The event must end after it starts and last no more than 366 days.")
+    start, end = convert(start, "starts_local"), convert(end, "ends_local")
+    if end <= start:
+        raise serializers.ValidationError({"ends_local": "Choose an end date and time after the start."})
+    if end - start > timedelta(days=366):
+        raise serializers.ValidationError({"ends_local": "An event can last up to 366 days."})
     return start, end
 
 

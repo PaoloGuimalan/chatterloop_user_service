@@ -63,9 +63,11 @@ def event_pins(actor, bounds, owner=None):
         group["events"].append(event)
 
     for group in groups.values():
-        group["events"].sort(key=lambda e: (e["status"] != "live", e["starts_at"], e["id"]))
+        group["events"].sort(key=lambda e: (
+            e["effective_priority"] != "main", e["status"] != "live", e["starts_at"], e["id"],
+        ))
         representative = group["events"][0]
         group.update(icon="calendar", color="rose", opacity=representative["opacity"],
-            effective_priority="main" if any(e["effective_priority"] == "main" for e in group["events"]) else "high",
+            effective_priority=representative["effective_priority"],
             marker_badge=representative["marker_badge"], host=representative["host"])
     return list(groups.values())

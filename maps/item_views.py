@@ -13,7 +13,7 @@ from .item_serializers import (
     ItemCreateSerializer, ItemListSerializer, ItemReadSerializer, ItemScopeSerializer,
     ItemSourcesSerializer, ItemWriteSerializer, item_source, validate_priority_for_owner,
 )
-from .item_viewport import ItemViewportSerializer, MAX_VIEWPORT_ITEMS, MIN_ZOOM, items_in_viewport
+from .item_viewport import ItemViewportSerializer, MAX_VIEWPORT_ITEMS, MIN_ZOOM, items_in_viewport, point_key
 from .models import Item
 from .pin_icons import get_pin_icons
 from .places import resolve_place
@@ -126,11 +126,15 @@ class ItemViewportView(ItemAPIView):
             from event.map_feed import event_pins
 
             pins = event_pins(access.actor, bounds, owner=owner) if events_enabled() else []
-            covered = {pin["place_id"] for pin in pins if pin["place_id"]}
             content["event_pins"] = pins
-            if covered:
-                content["places"] = [place for place in content["places"] if str(place["place_id"]) not in covered]
-                rows = [item for item in rows if not item.place_id or str(item.place_id) not in covered]
+            if pins:
+                covered_places = {pin["place_id"] for pin in pins if pin["place_id"]}
+                covered_points = {point_key(pin["latitude"], pin["longitude"]) for pin in pins}
+                content["places"] = [place for place in content["places"]
+                    if str(place["place_id"]) not in covered_places
+                    and point_key(place["latitude"], place["longitude"]) not in covered_points]
+                rows = [item for item in rows if str(item.place_id) not in covered_places
+                    and point_key(item.latitude, item.longitude) not in covered_points]
         if owner is None:
             rows = list(one_bookmark_per_place(rows, access.actor))
         return Response({
