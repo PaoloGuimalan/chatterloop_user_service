@@ -28,7 +28,7 @@ def occurrence_venue(series, occurrence=None, *, include_map_item=False):
 
 def realm_identity(realm):
     return {"entity_id": realm.entity_id, "realm_id": realm.pk, "type": realm.type,
-        "name": realm.name, "profile": realm.profile}
+        "name": realm.name, "profile": realm.profile, "is_verified": realm.is_verified}
 
 
 def event_host(series):
@@ -41,7 +41,8 @@ def event_host(series):
     account = getattr(host, "users", None)
     return {"entity_id": series.host_entity_id, "realm_id": None, "type": "user",
         "name": (" ".join(filter(None, (account.first_name, account.last_name))) or account.username)
-        if account else series.title, "profile": account.profile if account else None}
+        if account else series.title, "profile": account.profile if account else None,
+        "is_verified": bool(account and account.is_badged)}
 
 
 def conference_data(series):
@@ -73,6 +74,7 @@ def is_rescheduled(series, occurrence):
 
 def event_data(series, actor, occurrence=None, *, access=None, at=None, include_meeting=True):
     joined, manager = access if access is not None else event_access(series, actor)
+    parent = series.realm.parent
     event_at = at or timezone.now()
     starts_at = occurrence.starts_at if occurrence else series.starts_at
     ends_at = occurrence.ends_at if occurrence else series.ends_at
@@ -101,8 +103,8 @@ def event_data(series, actor, occurrence=None, *, access=None, at=None, include_
         "repeat_frequency": series.repeat_frequency, "repeat_weekdays": series.repeat_weekdays,
         "meeting_format": series.meeting_format if series.access != Series.Access.ONLY_ME else None,
         "host": event_host(series),
-        "community": realm_identity(series.realm.parent)
-        if series.realm.parent and series.realm.parent.type == "community" else None,
+        "community": realm_identity(parent) if parent and parent.type == "community" else None,
+        "group": realm_identity(parent) if parent and parent.type == "group" else None,
         "venue": occurrence_venue(series, occurrence) if can_see_venue and occurrence else None,
     }
     if include_meeting and (joined or manager) and status not in ("ended", "canceled"):

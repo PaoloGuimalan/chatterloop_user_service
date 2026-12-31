@@ -2,7 +2,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from event.models import Series
-from event.presentation import event_host, is_rescheduled
+from event.presentation import event_host, is_rescheduled, realm_identity
 from newsfeed.models import Post, PostTag
 from user_service.services.rabbitmq import Queues, RabbitMQClient
 
@@ -72,6 +72,7 @@ def group_event_snapshot(series, occurrence, at):
         "time_zone": occurrence.time_zone, "is_rescheduled": is_rescheduled(series, occurrence),
         "repeat_frequency": series.repeat_frequency, "repeat_weekdays": series.repeat_weekdays,
         "meeting_format": series.meeting_format, "host": event_host(series), "venue": None,
+        "group": realm_identity(series.realm.parent),
         "joined": False, "can_manage": False, "attendance": "none", "invite_id": None,
         "can_join": active and public, "can_request": active and series.access == Series.Access.PRIVATE,
     }

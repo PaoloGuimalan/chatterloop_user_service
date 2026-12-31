@@ -245,7 +245,7 @@ def _shared_pointer(post):
 
 
 def _event_moment_previews(viewer, sources):
-    """Resolve just the title and schedule shown on a Moment tile."""
+    """Resolve the title, host and schedule shown on a Moment tile."""
     if not sources:
         return {}
     from django.http import Http404
@@ -253,6 +253,7 @@ def _event_moment_previews(viewer, sources):
     from event.access import event_access
     from event.feature import enabled
     from event.models import Series
+    from event.presentation import event_host
     from event.views import slot_data
 
     if not enabled():
@@ -268,7 +269,7 @@ def _event_moment_previews(viewer, sources):
         elif details.get("event_id"):
             refs[moment_id] = (str(details["event_id"]), None, post.post_id)
 
-    series_by_id = Series.objects.select_related("realm__parent").exclude(
+    series_by_id = Series.objects.select_related("realm__parent", "host_entity__users", "host_entity__realms").exclude(
         access=Series.Access.ONLY_ME
     ).in_bulk({event_id for event_id, _, _ in refs.values()})
     permitted = {}
@@ -290,6 +291,7 @@ def _event_moment_previews(viewer, sources):
         override = occurrence.override
         previews[moment_id] = {
             "title": override.title_override if override and override.title_override is not None else series.title,
+            "host": event_host(series),
             "starts_at": occurrence.starts_at,
         }
     return previews

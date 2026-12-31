@@ -88,7 +88,7 @@ def resolve_event_host(actor, parent, host_as=None):
     if parent and parent.type == "page" and parent.entity_id == actor.pk:
         return actor
     if parent and parent.type == "group" and parent.parent_id is None and memberships(actor).filter(realm=parent).exists():
-        return parent.entity
+        return actor
     raise PermissionDenied(denied)
 
 

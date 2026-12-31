@@ -50,14 +50,34 @@ class CommunityHostTests(SimpleTestCase):
         self.assertIn("realm.event.create.self", params)
         self.assertIn("member", params)
 
+    def test_group_chat_uses_the_creators_active_identity_as_host(self):
+        group = SimpleNamespace(type="group", parent_id=None, entity=object())
+        with (
+            patch("event.access.actor_can_attend", return_value=True),
+            patch("event.access.effective_realm_access", return_value=SimpleNamespace(allowed=True)),
+            patch("event.access.memberships") as members,
+        ):
+            group_membership = members.return_value.filter.return_value
+            group_membership.exists.return_value = True
+            self.assertIs(resolve_event_host(self.actor, group), self.actor)
+            page = Entity(pk="member-page", type="realm")
+            self.assertIs(resolve_event_host(page, group), page)
+            with self.assertRaises(ValidationError):
+                resolve_event_host(self.actor, group, "community")
+            group_membership.exists.return_value = False
+            with self.assertRaises(PermissionDenied):
+                resolve_event_host(self.actor, group)
+
     def test_host_identity_preserves_the_person_or_page_under_the_community(self):
-        account = SimpleNamespace(first_name="Maya", last_name="Santos", username="maya", profile=None)
-        parent = SimpleNamespace(pk="riders", entity_id="riders-entity", type="community", name="Weekend Riders", profile=None)
+        account = SimpleNamespace(first_name="Maya", last_name="Santos", username="maya", profile=None, is_badged=True)
+        parent = SimpleNamespace(pk="riders", entity_id="riders-entity", type="community", name="Weekend Riders", profile=None,
+                                 is_verified=False)
         series = SimpleNamespace(realm=SimpleNamespace(parent=parent), title="Ride",
                                  host_entity=SimpleNamespace(type="user", users=account),
                                  host_entity_id="member")
         self.assertEqual(event_host(series)["name"], "Maya Santos")
-        page = SimpleNamespace(pk="page", entity_id="page-entity", type="page", name="Field Notes", profile=None)
+        self.assertTrue(event_host(series)["is_verified"])
+        page = SimpleNamespace(pk="page", entity_id="page-entity", type="page", name="Field Notes", profile=None, is_verified=True)
         series.host_entity = SimpleNamespace(type="realm", realms=page)
         series.host_entity_id = page.entity_id
         self.assertEqual(event_host(series)["realm_id"], "page")
