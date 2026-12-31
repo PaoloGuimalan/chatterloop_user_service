@@ -1,3 +1,5 @@
+from datetime import date
+
 from django.db.models import Count
 from rest_framework import serializers
 from .models import (
@@ -178,22 +180,33 @@ class PostSerializer(CommunityContributionMixin, serializers.ModelSerializer):
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
-        if instance.content_type == "event":
+        if instance.content_type == "event" or instance.file_type == "shared_event":
             from django.http import Http404
+            from event.feature import enabled
             from event.models import Series
             from event.presentation import event_data
             from event.views import slot_data
 
             request = self.context.get("request")
-            actor = getattr(request, "entity", None)
-            series = Series.objects.filter(announcement_reference=instance.pk).select_related("realm__parent", "place").first() if actor else None
-            if series:
+            actor = getattr(request, "entity", None) or self.context.get("event_viewer")
+            reference = (instance.details or {}).get("shared_event") if instance.file_type == "shared_event" else None
+            series = None
+            shared_id = reference.get("event_id") if isinstance(reference, dict) else None
+            if shared_id and actor and not hasattr(self, "_calendar_enabled"):
+                self._calendar_enabled = enabled()
+            if actor and (instance.file_type != "shared_event" or shared_id and self._calendar_enabled):
+                lookup = {"pk": shared_id} if shared_id else {"announcement_reference": instance.pk}
+                series = Series.objects.filter(**lookup).exclude(access=Series.Access.ONLY_ME).select_related(
+                    "realm__parent", "place", "map_item"
+                ).first()
+            data["event"] = None
+            if series is not None:
                 try:
-                    data["event"] = event_data(series, actor, slot_data(series), include_meeting=False)
-                except Http404:
-                    data["event"] = None
-            else:
-                data["event"] = None
+                    raw_slot = reference.get("occurrence_id") if shared_id else None
+                    slot = date.fromisoformat(raw_slot) if raw_slot else None
+                    data["event"] = event_data(series, actor, slot_data(series, slot), include_meeting=False)
+                except (Http404, TypeError, ValueError):
+                    pass
         if instance.content_type == "scene":
             counts = getattr(self, "scene_save_counts", {})
             data["saves_count"] = (

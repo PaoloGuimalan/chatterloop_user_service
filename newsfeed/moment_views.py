@@ -316,7 +316,7 @@ def _moment_preview(post, shared_preview=None):
     """
     references = list(post.references.all())
     first = references[0] if references else None
-    is_shared = post.file_type == "shared_post"
+    is_shared = post.file_type in {"shared_post", "shared_event"}
     if is_shared:
         shared_preview = shared_preview or {}
         return {
@@ -631,7 +631,7 @@ class EntityMomentsView(APIView):
 
             shared_previews = _shared_previews(viewer, posts)
             results = []
-            for post, data in zip(posts, PostSerializer(posts, many=True).data):
+            for post, data in zip(posts, PostSerializer(posts, many=True, context={"event_viewer": viewer}).data):
                 results.append(
                     {
                         **data,
@@ -1136,7 +1136,7 @@ class MomentArchiveView(APIView):
             return paginator.get_paginated_response(
                 [
                     {**data, "shared_preview": shared_previews.get(post.post_id)}
-                    for post, data in zip(page, PostSerializer(page, many=True).data)
+                    for post, data in zip(page, PostSerializer(page, many=True, context={"event_viewer": viewer}).data)
                 ]
             )
         except Exception as e:
