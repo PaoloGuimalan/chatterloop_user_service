@@ -26,13 +26,22 @@ def occurrence_venue(series, occurrence=None, *, include_map_item=False):
     return venue
 
 
+def realm_identity(realm):
+    return {"entity_id": realm.entity_id, "realm_id": realm.pk, "type": realm.type,
+        "name": realm.name, "profile": realm.profile}
+
+
 def event_host(series):
     parent = series.realm.parent
-    account = getattr(series.realm.created_by, "users", None) if parent is None else None
-    return {"entity_id": series.host_entity_id, "realm_id": parent.pk if parent else None,
-        "type": parent.type if parent else "user",
-        "name": parent.name if parent else " ".join((account.first_name, account.last_name)) if account else series.title,
-        "profile": parent.profile if parent else account.profile if account else None}
+    if parent and parent.entity_id == series.host_entity_id:
+        return realm_identity(parent)
+    host = series.host_entity
+    if host.type == "realm" and (page := getattr(host, "realms", None)):
+        return realm_identity(page)
+    account = getattr(host, "users", None)
+    return {"entity_id": series.host_entity_id, "realm_id": None, "type": "user",
+        "name": (" ".join(filter(None, (account.first_name, account.last_name))) or account.username)
+        if account else series.title, "profile": account.profile if account else None}
 
 
 def conference_data(series):
@@ -92,6 +101,8 @@ def event_data(series, actor, occurrence=None, *, access=None, at=None, include_
         "repeat_frequency": series.repeat_frequency, "repeat_weekdays": series.repeat_weekdays,
         "meeting_format": series.meeting_format if series.access != Series.Access.ONLY_ME else None,
         "host": event_host(series),
+        "community": realm_identity(series.realm.parent)
+        if series.realm.parent and series.realm.parent.type == "community" else None,
         "venue": occurrence_venue(series, occurrence) if can_see_venue and occurrence else None,
     }
     if include_meeting and (joined or manager) and status not in ("ended", "canceled"):

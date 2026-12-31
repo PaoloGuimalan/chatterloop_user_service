@@ -75,6 +75,7 @@ def absolute_range(start, end, zone):
 class SeriesInput(serializers.Serializer):
     creation_key = serializers.UUIDField(required=False)
     parent_id = serializers.CharField(max_length=150, required=False, allow_null=True)
+    host_as = serializers.ChoiceField(choices=("community", "self"), required=False)
     title = serializers.CharField(max_length=160)
     description = serializers.CharField(max_length=12000, allow_blank=True, required=False)
     access = serializers.ChoiceField(choices=Series.Access.choices, default=Series.Access.PUBLIC)
@@ -101,6 +102,8 @@ class SeriesInput(serializers.Serializer):
             attrs["repeat_weekdays"] = sorted(set(days)) if repeat == Series.Repeat.WEEKLY else []
         if series and "parent_id" in attrs:
             raise serializers.ValidationError({"parent_id": "The host is fixed after creation."})
+        if series and "host_as" in attrs:
+            raise serializers.ValidationError({"host_as": "The host is fixed after creation."})
         if series and "creation_key" in attrs:
             raise serializers.ValidationError({"creation_key": "The creation key is fixed after creation."})
         if access == Series.Access.ONLY_ME:

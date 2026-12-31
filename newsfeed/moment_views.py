@@ -24,7 +24,7 @@ gates and words them by kind). REPLIES are chat messages whose replyingTo is
 
 import logging
 import uuid
-from datetime import timezone as dt_timezone
+from datetime import date, timezone as dt_timezone
 
 from django.db.models import Exists, F, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Coalesce
@@ -244,7 +244,58 @@ def _shared_pointer(post):
     return None
 
 
-def _shared_previews(viewer, moments, *, membership_cache=None):
+def _event_moment_previews(viewer, sources):
+    """Resolve just the title and schedule shown on a Moment tile."""
+    if not sources:
+        return {}
+    from django.http import Http404
+
+    from event.access import event_access
+    from event.feature import enabled
+    from event.models import Series
+    from event.views import slot_data
+
+    if not enabled():
+        return {}
+
+    refs = {}
+    for moment_id, post in sources.items():
+        details = post.details if isinstance(post.details, dict) else {}
+        if post.file_type == "shared_event":
+            ref = details.get("shared_event")
+            if isinstance(ref, dict) and ref.get("event_id"):
+                refs[moment_id] = (str(ref["event_id"]), ref.get("occurrence_id"), None)
+        elif details.get("event_id"):
+            refs[moment_id] = (str(details["event_id"]), None, post.post_id)
+
+    series_by_id = Series.objects.select_related("realm__parent").exclude(
+        access=Series.Access.ONLY_ME
+    ).in_bulk({event_id for event_id, _, _ in refs.values()})
+    permitted = {}
+    previews = {}
+    for moment_id, (event_id, occurrence_id, announcement_id) in refs.items():
+        series = series_by_id.get(event_id)
+        if not series or (announcement_id and series.announcement_reference != announcement_id):
+            continue
+        try:
+            if event_id not in permitted:
+                permitted[event_id] = False
+                event_access(series, viewer)
+                permitted[event_id] = True
+            if not permitted[event_id]:
+                continue
+            occurrence = slot_data(series, date.fromisoformat(occurrence_id) if occurrence_id else None)
+        except (Http404, TypeError, ValueError):
+            continue
+        override = occurrence.override
+        previews[moment_id] = {
+            "title": override.title_override if override and override.title_override is not None else series.title,
+            "starts_at": occurrence.starts_at,
+        }
+    return previews
+
+
+def _shared_previews(viewer, moments, *, membership_cache=None, include_event_tiles=False):
     """
     {moment post_id: preview} for the shared-post moments among `moments` -
     what a tile, a reply chip or the archive draws for them without fetching
@@ -257,15 +308,20 @@ def _shared_previews(viewer, moments, *, membership_cache=None):
     """
     pointers = {m.post_id: _shared_pointer(m) for m in moments}
     pointers = {k: v for k, v in pointers.items() if v}
-    if not pointers:
-        return {}
+    event_sources = {
+        moment.post_id: moment for moment in moments
+        if include_event_tiles and moment.file_type == "shared_event"
+    }
 
     def load(ids):
+        ids = set(ids)
+        if not ids:
+            return {}
         return {
             p.post_id: p
             for p in Post.objects.select_related("entity")
             .prefetch_related("references", "privacy_users", "tagging__entity__realms")
-            .filter(post_id__in=set(ids), deleted_at=None, is_archived=False)
+            .filter(post_id__in=ids, deleted_at=None, is_archived=False)
         }
 
     shared = load(pointers.values())
@@ -282,6 +338,8 @@ def _shared_previews(viewer, moments, *, membership_cache=None):
         if post is None or not can_view_post(post, viewer, membership_cache=membership_cache):
             previews[moment_id] = {"post_id": shared_id, "available": False}
             continue
+        if include_event_tiles and post.content_type == "event":
+            event_sources[moment_id] = post
         media = _first_media(post)
         original = originals.get(_shared_pointer(post) or "")
         if media is None and original is not None and can_view_post(original, viewer, membership_cache=membership_cache):
@@ -305,6 +363,9 @@ def _shared_previews(viewer, moments, *, membership_cache=None):
             )
             if community is not None:
                 previews[moment_id]["community"] = community_metadata(community, viewer, membership_cache=membership_cache)
+    event_previews = _event_moment_previews(viewer, event_sources)
+    for moment_id in event_sources:
+        previews.setdefault(moment_id, {})["event_preview"] = event_previews.get(moment_id)
     return previews
 
 
@@ -327,6 +388,8 @@ def _moment_preview(post, shared_preview=None):
             "thumbnail": shared_preview.get("thumbnail"),
             "media_type": shared_preview.get("media_type"),
             "shared_preview": shared_preview or None,
+            **({"event_preview": shared_preview.get("event_preview")}
+               if post.file_type == "shared_event" or "event_preview" in shared_preview else {}),
             "date_posted": post.date_posted,
             "expires_at": post.expires_at,
         }
@@ -499,7 +562,7 @@ class MomentTrayView(APIView):
             entities = _entities_by_id(by_author.keys())
 
             shared_previews = _shared_previews(
-                viewer, [authored[-1] for authored in by_author.values()]
+                viewer, [authored[-1] for authored in by_author.values()], include_event_tiles=True,
             )
 
             tray = []

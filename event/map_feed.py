@@ -27,7 +27,8 @@ def event_pins(actor, bounds, owner=None, *, main_bookmarks=()):
     now = timezone.now()
     rows = visible_series(actor).filter(canceled_at__isnull=True)
     if owner:
-        rows = rows.filter(host_entity=owner)
+        rows = rows.filter(Q(host_entity=owner) |
+            Q(realm__parent__type="community", realm__parent__entity=owner))
     occurrence_venue_present = Q(overrides__override_venue=True) & (
         Q(overrides__place_override__isnull=False) | Q(overrides__map_item_override__isnull=False)
         | Q(overrides__pin_latitude_override__isnull=False)

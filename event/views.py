@@ -20,12 +20,14 @@ from community.invites import create_invite
 from community.models import Invite, Member, Realm
 from community.posts import can_read_community
 from community.serializers import InviteSerializer, RealmMemberSerializer
-from entity.models import EntityPermission, PermissionCatalogEntry, RolePermission
 from entity.permissions import Permission
 from entity.services.blocking import is_blocked
 from entity.services.follows import get_profile_relationship_state
 from entity.services.permission_resolver import has_active_permission
-from event.access import HOST_TYPES, can_create_for, event_access, host_scope, memberships, require_management, visible_series
+from event.access import (
+    COMMUNITY_HOST_PERMISSIONS, HOST_TYPES, eligible_community_event_hosts, event_access,
+    host_scope, memberships, require_management, visible_series,
+)
 from event.announcements import enqueue_announcement, refresh_group_announcement, set_announcement
 from event.feature import enabled
 from event.models import OccurrenceOverride, Series
@@ -101,6 +103,8 @@ class ProfileEventsView(EventAPI):
         actor = request.entity
         owner = self.profile_owner(entity_id, actor)
         hosted = Q(host_entity_id=entity_id)
+        if owner["type"] == "community":
+            hosted |= Q(realm__parent__type="community", realm__parent__entity_id=entity_id)
         joined = Q(realm_id__in=memberships(entity_id).values("realm_id"))
         relation = {"hosted": hosted, "joined": joined & ~hosted, "all": hosted | joined}[scope]
         at = timezone.now()
@@ -129,6 +133,10 @@ class ProfileEventsView(EventAPI):
         for occurrence, series, can_see_venue in paginator.paginate_queryset(upcoming, request):
             override = occurrence.override
             venue = occurrence_venue(series, occurrence) if can_see_venue else None
+            is_hosted = str(series.host_entity_id) == entity_id
+            if not is_hosted and owner["type"] == "community":
+                parent = series.realm.parent
+                is_hosted = bool(parent and parent.type == "community" and str(parent.entity_id) == entity_id)
             results.append({
                 "id": str(series.pk),
                 "occurrence_id": occurrence.slot.isoformat(),
@@ -137,7 +145,7 @@ class ProfileEventsView(EventAPI):
                 "ends_at": occurrence.ends_at,
                 "access": series.access,
                 "venue_label": venue["label"] if venue else None,
-                "relation": "hosted" if str(series.host_entity_id) == entity_id else "joined",
+                "relation": "hosted" if is_hosted else "joined",
             })
         response = paginator.get_paginated_response(results)
         response.data["owner"] = owner
@@ -204,13 +212,14 @@ class CalendarView(EventAPI):
         form.is_valid(raise_exception=True)
         values = dict(form.validated_data)
         parent_id = values.pop("parent_id", None)
+        host_as = values.pop("host_as", None)
         parent = get_object_or_404(Realm, pk=parent_id, type__in=HOST_TYPES) if parent_id else (
             Realm.objects.filter(entity=request.entity, type="page").first() if request.entity.type == "realm" else None)
         if values["access"] == Series.Access.ONLY_ME and parent and parent.type != "page":
             raise ValidationError({"access": "Only me is available for your own calendar."})
         mode, room_id = values.pop("conference", None), values.pop("conference_id", None)
         try:
-            series = create_series(request.entity, values, parent)
+            series = create_series(request.entity, values, parent, host_as=host_as)
         except IntegrityError:
             prior = Series.objects.filter(creation_key=creation_key).first() if creation_key else None
             if prior:
@@ -232,16 +241,7 @@ class HostView(EventAPI):
     def get(self, request):
         actor = request.entity
         members = memberships(actor)
-        permission = Permission.REALM_EVENT_CREATE
-        active = PermissionCatalogEntry.objects.filter(code=permission, scope="realm", is_active=True, realm_types__code="community")
-        overrides = EntityPermission.objects.filter(entity=actor, realm_id=OuterRef("realm_id"), permission__code=permission).filter(
-            Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
-        grants = RolePermission.objects.filter(role_id=OuterRef("role_id"), permission__code=permission)
-        eligible_communities = members.filter(realm__type="community").alias(
-            active_grant=Exists(active), allowed=Exists(overrides.filter(effect="grant")),
-            denied=Exists(overrides.filter(effect="deny")), role_grant=Exists(grants),
-        ).filter(Q(active_grant=True) & (Q(role__is_default=True, role__code="owner")
-            | (Q(denied=False) & (Q(allowed=True) | Q(role_grant=True)))))
+        eligible_communities = eligible_community_event_hosts(actor)
         options = active_realms(Realm.objects.filter(
             Q(pk__in=eligible_communities.values("realm_id"))
             | Q(pk__in=members.values("realm_id"), type="group", parent_id=None) | Q(entity=actor, type="page"),
@@ -250,11 +250,23 @@ class HostView(EventAPI):
             options = options.filter(Q(name__icontains=term) | Q(slug__icontains=term))
         pager = EventPagination()
         page = pager.paginate_queryset(options.order_by("name", "pk"), request, view=self)
+        modes_by_realm = {
+            member.realm_id: [mode for mode in COMMUNITY_HOST_PERMISSIONS if getattr(member, f"host_as_{mode}")]
+            for member in eligible_communities.filter(realm_id__in=[realm.pk for realm in page if realm.type == "community"])
+        }
         response = pager.get_paginated_response([
-            {"id": realm.pk, "name": realm.name, "type": realm.type, "profile": realm.profile, "entity_id": realm.entity_id}
+            {"id": realm.pk, "name": realm.name, "type": realm.type, "profile": realm.profile, "entity_id": realm.entity_id,
+             "is_verified": realm.is_verified,
+             **({"host_as_options": modes_by_realm.get(realm.pk, [])} if realm.type == "community" else {})}
             for realm in page
         ])
         response.data["active_entity_id"] = actor.pk
+        if any("self" in modes for modes in modes_by_realm.values()):
+            account = getattr(actor, "users", None) if actor.type == "user" else None
+            realm = getattr(actor, "realms", None) if actor.type == "realm" else None
+            response.data["active_host_is_verified"] = bool(
+                getattr(account, "is_badged", False) or getattr(realm, "is_verified", False)
+            )
         return response
 
 

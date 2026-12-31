@@ -40,7 +40,7 @@ class ProfileEventsTests(SimpleTestCase):
             return False, False
 
         with patch("event.views.Series.objects.filter", return_value=rows), \
-             patch.object(ProfileEventsView, "profile_owner", return_value={"id": "owner"}), \
+             patch.object(ProfileEventsView, "profile_owner", return_value={"id": "owner", "type": "user"}), \
              patch("event.views.event_access", side_effect=event_access), \
              patch("event.views.timezone.now", return_value=now):
             response = ProfileEventsView().get(request, "owner")

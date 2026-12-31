@@ -1,17 +1,21 @@
-from django.db.models import Exists, F, OuterRef, Q
+from django.db.models import Case, Exists, F, OuterRef, Q, Value, When
 from django.http import Http404
-from rest_framework.exceptions import PermissionDenied
+from django.utils import timezone
+from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from community.access import active_realms, effective_realm_access
 from community.models import Invite, Member, Realm
-from entity.models import Connection, Follow
+from entity.models import Connection, EntityPermission, Follow, PermissionCatalogEntry, RolePermission
 from entity.permissions import Permission
 from entity.services.blocking import get_blocked_account_ids
-from entity.services.permission_resolver import has_active_permission
 from event.models import Series
 
 
 HOST_TYPES = ("community", "page", "group")
+COMMUNITY_HOST_PERMISSIONS = {
+    "community": Permission.REALM_EVENT_CREATE,
+    "self": Permission.REALM_EVENT_CREATE_SELF,
+}
 
 
 def memberships(actor):
@@ -39,18 +43,53 @@ def host_scope(parent, actor):
     return memberships(actor).filter(realm=parent).exists()
 
 
-def can_create_for(actor, parent):
+def eligible_community_event_hosts(actor):
+    owner = Q(role__is_default=True, role__code="owner")
+    options = {}
+    for mode, permission in COMMUNITY_HOST_PERMISSIONS.items():
+        active = PermissionCatalogEntry.objects.filter(
+            code=permission, scope="realm", is_active=True, realm_types__code="community",
+        )
+        overrides = EntityPermission.objects.filter(
+            entity=actor, realm_id=OuterRef("realm_id"), permission__code=permission,
+        ).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+        role_grant = RolePermission.objects.filter(role_id=OuterRef("role_id"), permission__code=permission)
+        allowed = Exists(active) & (
+            owner | (~Exists(overrides.filter(effect="deny")) & (
+                Exists(overrides.filter(effect="grant")) | Exists(role_grant)
+            ))
+        )
+        options[f"host_as_{mode}"] = Case(When(allowed, then=Value(True)), default=Value(False))
+    return memberships(actor).filter(realm__type="community").annotate(**options).filter(
+        Q(host_as_community=True) | Q(host_as_self=True),
+    )
+
+
+def resolve_event_host(actor, parent, host_as=None):
+    denied = "You cannot create an event for this host."
     if not actor_can_attend(actor):
-        return False
-    if parent is None:
-        return actor.type == "user"
-    if parent.type not in HOST_TYPES or not effective_realm_access(parent).allowed:
-        return False
-    if parent.type == "page":
-        return str(parent.entity_id) == str(actor.pk)
-    if parent.type == "group":
-        return parent.parent_id is None and memberships(actor).filter(realm=parent).exists()
-    return has_active_permission(actor, Permission.REALM_EVENT_CREATE, parent, fresh=True)
+        raise PermissionDenied(denied)
+    if parent and (parent.type not in HOST_TYPES or not effective_realm_access(parent).allowed):
+        raise PermissionDenied(denied)
+    if parent and parent.type == "community":
+        membership = eligible_community_event_hosts(actor).filter(realm=parent).first()
+        allowed = [mode for mode in COMMUNITY_HOST_PERMISSIONS if membership and getattr(membership, f"host_as_{mode}")]
+        # Older clients leave this empty. Keep the existing community default
+        # when both are available, and auto-select a sole grant.
+        mode = host_as or (allowed[0] if allowed else None)
+        if mode not in allowed:
+            raise PermissionDenied(denied)
+        return actor if mode == "self" else parent.entity
+
+    if host_as is not None:
+        raise ValidationError({"host_as": "Choose a hosting identity only for a community event."})
+    if not parent and actor.type == "user":
+        return actor
+    if parent and parent.type == "page" and parent.entity_id == actor.pk:
+        return actor
+    if parent and parent.type == "group" and parent.parent_id is None and memberships(actor).filter(realm=parent).exists():
+        return parent.entity
+    raise PermissionDenied(denied)
 
 
 def can_manage(series, actor):

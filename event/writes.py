@@ -4,13 +4,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.db import transaction
 from django.utils import timezone
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import ValidationError
 
 from community.access import lock_realm_mutation
 from community.models import Member, Realm
 from entity.models import Entity
 from entity.roles import get_default_role
-from event.access import can_create_for
+from event.access import resolve_event_host
 from event.models import Series
 from event.schedule import next_occurrence
 from event.venues import venue_coordinates
@@ -66,12 +66,10 @@ def reminder_pointer(series, at):
 
 
 @transaction.atomic
-def create_series(actor, values, parent):
+def create_series(actor, values, parent, *, host_as=None):
     if parent:
         parent = lock_realm_mutation(parent, actor)
-    if not can_create_for(actor, parent):
-        raise PermissionDenied("You cannot create an event for this host.")
-    host = parent.entity if parent else actor
+    host = resolve_event_host(actor, parent, host_as)
     realm = Realm.objects.create(entity=Entity.objects.create(type="realm"), name=values["title"][:150],
         created_by=actor, type="event", parent=parent, is_private=values["access"] != Series.Access.PUBLIC)
     Member.objects.create(entity=actor, realm=realm, added_by=actor, role=get_default_role("owner", realm=realm))
