@@ -10,6 +10,9 @@ from event.venues import venue_coordinates, venue_fields
 from maps.places import place_data
 
 
+_UNLOADED_INVITE = object()
+
+
 def occurrence_venue(series, occurrence=None, *, include_map_item=False):
     fields = venue_fields(series, occurrence.override if occurrence else None)
     place, item = fields["place"], fields["map_item"]
@@ -72,7 +75,12 @@ def is_rescheduled(series, occurrence):
     return scheduled is None or (occurrence.starts_at, occurrence.ends_at) != (scheduled.starts_at, scheduled.ends_at)
 
 
-def event_data(series, actor, occurrence=None, *, access=None, at=None, include_meeting=True):
+def attendance_invites(actor):
+    return Invite.objects.filter(target_entity=actor).exclude(status="revoked").order_by("-created_at")
+
+
+def event_data(series, actor, occurrence=None, *, access=None, at=None, include_meeting=True,
+               attendance_invite=_UNLOADED_INVITE):
     joined, manager = access if access is not None else event_access(series, actor)
     parent = series.realm.parent
     event_at = at or timezone.now()
@@ -82,7 +90,10 @@ def event_data(series, actor, occurrence=None, *, access=None, at=None, include_
     canceled = bool(series.canceled_at or (occurrence and occurrence.canceled))
     status = "canceled" if canceled else "ended" if event_at >= ends_at else "live" if event_at >= starts_at else "upcoming"
     can_see_venue = series.access == Series.Access.PUBLIC or joined or manager
-    invite = Invite.objects.filter(realm_id=series.pk, target_entity=actor).exclude(status="revoked").order_by("-created_at").first() if not joined else None
+    invite = None
+    if not joined:
+        invite = (attendance_invites(actor).filter(realm_id=series.pk).first()
+                  if attendance_invite is _UNLOADED_INVITE else attendance_invite)
     attendance = "joined" if joined else "none"
     if invite and invite.status == "pending":
         attendance = "invited" if invite.kind == "invite" else "request_pending"

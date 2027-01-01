@@ -1,12 +1,12 @@
 from datetime import timedelta
 
-from django.db.models import Exists, OuterRef, Q
-from django.http import Http404
+from django.db.models import Exists, OuterRef, Prefetch, Q
 from django.utils import timezone
 
-from event.access import event_access, visible_series
+from entity.services.blocking import get_blocked_account_ids
+from event.access import map_event_access, visible_map_series
 from event.models import Series
-from event.presentation import event_data, occurrence_venue
+from event.presentation import attendance_invites, event_data, occurrence_venue
 from event.schedule import next_occurrence
 from event.venues import venue_overrides
 from maps.item_viewport import _project_latitude, point_key
@@ -23,9 +23,12 @@ def intersects(bounds, lat, lng):
     return all(a * adjusted + b * projected >= c - 1e-9 for a, b, c in bounds.get("edges", ()))
 
 
-def event_pins(actor, bounds, owner=None, *, main_bookmarks=()):
+def event_pins(actor, bounds, owner=None, *, main_bookmarks=(), blocked=None):
+    if actor is None:
+        return []
     now = timezone.now()
-    rows = visible_series(actor).filter(canceled_at__isnull=True)
+    blocked = get_blocked_account_ids(actor) if blocked is None else blocked
+    rows = visible_map_series(actor, blocked).filter(canceled_at__isnull=True)
     if owner:
         rows = rows.filter(Q(host_entity=owner) |
             Q(realm__parent__type="community", realm__parent__entity=owner))
@@ -68,12 +71,13 @@ def event_pins(actor, bounds, owner=None, *, main_bookmarks=()):
     main_place_keys = {str(pk) for pk in main_place_ids}
     main_item_keys = {str(pk) for pk in main_item_ids}
     groups = {}
-    for series in rows.prefetch_related(venue_overrides()):
-        try:
-            access = event_access(series, actor)
-        except Http404:
-            continue
-        if series.access != Series.Access.PUBLIC and not any(access):
+    latest_invites = Prefetch(
+        "realm__realm_invites", queryset=attendance_invites(actor).only("id", "realm_id", "kind", "status")[:1],
+        to_attr="latest_map_invites",
+    )
+    for series in rows.prefetch_related(venue_overrides(), latest_invites, "host_entity__users", "host_entity__realms"):
+        access = map_event_access(series, actor)
+        if access is None or (series.access != Series.Access.PUBLIC and not any(access)):
             continue
         item = next_occurrence(series, now, overrides=series.overrides.all())
         if not item or not (venue := occurrence_venue(series, item, include_map_item=True)):
@@ -86,7 +90,8 @@ def event_pins(actor, bounds, owner=None, *, main_bookmarks=()):
         priority = "main" if access[0] and soon else "high"
         if not in_view and priority != "main" and not covers_main:
             continue
-        event = event_data(series, actor, item, access=access, at=now, include_meeting=False)
+        invite = next(iter(series.realm.latest_map_invites), None)
+        event = event_data(series, actor, item, access=access, at=now, include_meeting=False, attendance_invite=invite)
         event.update(effective_priority=priority, opacity=0.75 if series.repeat_frequency != "none" and not soon else 1,
             marker_badge="play" if item.starts_at <= now else "clock")
         key = venue["place_id"] or f"pin:{lat:.6f},{lng:.6f}"

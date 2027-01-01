@@ -64,9 +64,10 @@ class EventVenuePinTests(SimpleTestCase):
         now = datetime(2027, 1, 1, 5, tzinfo=UTC)
         venue = {"place_id": "shared-place", "latitude": 14.6, "longitude": 121.0}
         actor = object()
+        realm = SimpleNamespace(latest_map_invites=[])
         events = [
-            SimpleNamespace(pk="live", access="public", repeat_frequency="none", overrides=MagicMock()),
-            SimpleNamespace(pk="joined", access="public", repeat_frequency="weekly", overrides=MagicMock()),
+            SimpleNamespace(pk="live", access="public", repeat_frequency="none", overrides=MagicMock(), realm=realm),
+            SimpleNamespace(pk="joined", access="public", repeat_frequency="weekly", overrides=MagicMock(), realm=realm),
         ]
         live = SimpleNamespace(starts_at=now - timedelta(minutes=10))
         upcoming = SimpleNamespace(starts_at=now + timedelta(hours=1))
@@ -79,8 +80,8 @@ class EventVenuePinTests(SimpleTestCase):
             return {"id": series.pk, "host": {"name": series.pk}, "starts_at": occurrence.starts_at,
                 "status": "live" if occurrence is live else "upcoming"}
 
-        with (patch("event.map_feed.visible_series", return_value=rows),
-              patch("event.map_feed.event_access", side_effect=[(False, False), (True, False)] * 3),
+        with (patch("event.map_feed.visible_map_series", return_value=rows),
+              patch("event.map_feed.map_event_access", side_effect=[(False, False), (True, False)] * 3),
               patch("event.map_feed.next_occurrence", side_effect=[live, upcoming] * 3),
               patch("event.map_feed.occurrence_venue", return_value=venue),
               patch("event.map_feed.event_data", side_effect=details),
@@ -92,7 +93,7 @@ class EventVenuePinTests(SimpleTestCase):
             ]
             for bounds in viewports:
                 with self.subTest(bounds=bounds):
-                    pin, = event_pins(actor, bounds)
+                    pin, = event_pins(actor, bounds, blocked=())
                     self.assertEqual(pin["id"], "shared-place")
                     self.assertEqual(pin["effective_priority"], "main")
                     self.assertEqual(pin["marker_badge"], "clock")

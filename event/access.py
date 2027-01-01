@@ -22,21 +22,30 @@ def memberships(actor):
     return Member.objects.filter(entity=actor, role__realm_id=F("realm_id"))
 
 
-def actor_can_attend(actor):
+def _attendee_profiles(actor):
     if actor is None:
-        return False
+        return None
     if actor.type == "user":
         from user.models import Account
-        return Account.objects.filter(entity=actor, is_active=True).exists()
-    return actor.type == "realm" and active_realms(Realm.objects.filter(entity=actor, type="page")).exists()
+        return Account.objects.filter(entity=actor, is_active=True)
+    if actor.type == "realm":
+        return active_realms(Realm.objects.filter(entity=actor, type="page"))
+    return None
+
+
+def actor_can_attend(actor):
+    profiles = _attendee_profiles(actor)
+    return profiles is not None and profiles.exists()
+
+
+def _host_open_to(parent, actor):
+    return parent is None or (parent.type == "page" and (
+        not parent.is_private or str(parent.entity_id) == str(actor.pk)
+    ))
 
 
 def host_scope(parent, actor):
-    if parent is None:
-        return True
-    if parent.type == "page" and not parent.is_private:
-        return True
-    if parent.type == "page" and str(parent.entity_id) == str(actor.pk):
+    if _host_open_to(parent, actor):
         return True
     if parent.type == "page" and Follow.objects.filter(follower=actor, followee=parent.entity, status=True).exists():
         return True
@@ -92,12 +101,14 @@ def resolve_event_host(actor, parent, host_as=None):
     raise PermissionDenied(denied)
 
 
+def _manager_memberships(actor):
+    return memberships(actor).filter(role__is_default=True, role__code__in=("owner", "admin"))
+
+
 def can_manage(series, actor):
     if not host_scope(series.realm.parent, actor):
         return False
-    return str(series.realm.created_by_id) == str(actor.pk) or memberships(actor).filter(
-        realm_id=series.pk, role__is_default=True, role__code__in=("owner", "admin"),
-    ).exists()
+    return str(series.realm.created_by_id) == str(actor.pk) or _manager_memberships(actor).filter(realm_id=series.pk).exists()
 
 
 def check_host_access(series, actor):
@@ -111,19 +122,21 @@ def check_host_access(series, actor):
     return host_scope(series.realm.parent, actor)
 
 
+def _requires_connection(series, joined, manager, targeted):
+    return series.announcement_audience == "connections" and not (joined or manager or targeted)
+
+
 def event_access(series, actor):
     if not check_host_access(series, actor):
         raise Http404("Event unavailable.")
     joined = memberships(actor).filter(realm_id=series.pk).exists()
     manager = can_manage(series, actor)
     targeted = Invite.objects.filter(realm_id=series.pk, target_entity=actor, kind="invite", status="pending").exists()
-    if not (joined or manager or targeted):
-        if series.announcement_audience == "connections":
-            if not Connection.objects.filter(
-                Q(action_by=actor, involved_entity_id=series.host_entity_id) |
-                Q(involved_entity=actor, action_by_id=series.host_entity_id), status=True,
-            ).exists():
-                raise Http404("Event unavailable.")
+    if _requires_connection(series, joined, manager, targeted) and not Connection.objects.filter(
+        Q(action_by=actor, involved_entity_id=series.host_entity_id) |
+        Q(involved_entity=actor, action_by_id=series.host_entity_id), status=True,
+    ).exists():
+        raise Http404("Event unavailable.")
     return joined, manager
 
 
@@ -145,6 +158,40 @@ def visible_series(actor):
         ).filter(Q(realm__created_by=actor) | Q(host_entity=actor) | Q(joined_event=True)
                  | Q(joined_host=True) | Q(invited_event=True)
                  | Q(connected_host=True, announcement_audience__in=("public", "connections"))))
+
+
+def visible_map_series(actor, blocked):
+    profiles = _attendee_profiles(actor)
+    if profiles is None:
+        return Series.objects.none()
+    return (visible_series(actor)
+        .filter(Exists(profiles))
+        .exclude(Q(host_entity_id__in=blocked) | Q(realm__created_by_id__in=blocked))
+        .annotate(
+            event_manager_role=Exists(_manager_memberships(actor).filter(realm_id=OuterRef("realm_id"))),
+            follows_parent=Exists(Follow.objects.filter(
+                follower=actor, followee_id=OuterRef("realm__parent__entity_id"), status=True,
+            )),
+        ))
+
+
+def map_event_access(series, actor):
+    """Apply the remaining access rules to a row from visible_map_series."""
+    parent = series.realm.parent
+    in_host_scope = (_host_open_to(parent, actor) or series.joined_host
+                     or (parent.type == "page" and series.follows_parent))
+    creator = str(series.realm.created_by_id) == str(actor.pk)
+    if series.access == Series.Access.ONLY_ME:
+        if not creator:
+            return None
+    elif not in_host_scope:
+        return None
+
+    joined = series.joined_event
+    manager = in_host_scope and (creator or series.event_manager_role)
+    if _requires_connection(series, joined, manager, series.invited_event) and not series.connected_host:
+        return None
+    return joined, manager
 
 
 def require_management(series, actor):

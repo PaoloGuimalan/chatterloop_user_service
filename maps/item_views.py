@@ -125,7 +125,8 @@ class ItemViewportView(ItemAPIView):
             from event.feature import enabled as events_enabled
             from event.map_feed import event_pins
 
-            pins = event_pins(access.actor, bounds, owner=owner, main_bookmarks=main_items) if events_enabled() else []
+            pins = event_pins(access.actor, bounds, owner=owner, main_bookmarks=main_items,
+                blocked=access.blocked) if events_enabled() else []
             content["event_pins"] = pins
             if pins:
                 covered_places = {pin["place_id"] for pin in pins if pin["place_id"]}

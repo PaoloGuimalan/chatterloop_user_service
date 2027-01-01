@@ -6,11 +6,12 @@ from unittest.mock import patch
 from django.apps import apps
 from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from community.models import Member, Realm
-from entity.models import Entity
+from community.models import Invite, Member, Realm
+from entity.models import Block, Entity, Follow
 from entity.roles import get_default_role
 from event.map_feed import event_pins
 from event.models import OccurrenceOverride, Series
@@ -36,11 +37,12 @@ class EventVenueTests(TestCase):
         cls.raw = Item.objects.create(entity=cls.actor, name="Trail stop", address="End of the footpath",
             latitude=14.7, longitude=121)
 
-    def series(self, *, starts_in=timedelta(minutes=30), **venue):
+    def series(self, *, starts_in=timedelta(minutes=30), creator=None, host=None, parent=None, **venue):
+        creator = creator or self.actor
         realm = Realm.objects.create(entity=Entity.objects.create(type="realm"), type="event",
-            name="Coffee ride", created_by=self.actor)
+            name="Coffee ride", created_by=creator, parent=parent)
         start = timezone.now() + starts_in
-        return Series.objects.create(realm=realm, host_entity=self.actor, title=realm.name,
+        return Series.objects.create(realm=realm, host_entity=host or creator, title=realm.name,
             starts_at=start, ends_at=start + timedelta(hours=1), time_zone="UTC", **venue)
 
     def test_each_venue_source_saves_the_expected_links(self):
@@ -110,6 +112,70 @@ class EventVenueTests(TestCase):
         result = self.viewport(distant)
         self.assertEqual(result["event_pins"], [])
         self.assertIn(str(self.linked.pk), [item["id"] for item in result["items"]])
+
+    def test_viewport_query_count_stays_constant_as_event_count_grows(self):
+        parent = Realm.objects.create(entity=Entity.objects.create(type="realm"), type="community",
+            name="Coffee riders", created_by=self.actor)
+        viewer = Account.objects.create(entity=Entity.objects.create(type="user"), username="pin-viewer",
+            email="pin-viewer@example.com")
+        Member.objects.create(entity=viewer.entity, realm=parent, added_by=self.actor,
+            role=get_default_role("member", realm=parent))
+        self.series(parent=parent, place=self.place)
+        bounds = {"west": 120.9, "east": 121.1, "south": 14.5, "north": 14.65}
+
+        with CaptureQueriesContext(connection) as single:
+            one = self.viewport(bounds, viewer)
+        self.assertEqual(len(one["event_pins"][0]["events"]), 1)
+
+        for _ in range(7):
+            self.series(parent=parent, place=self.place)
+
+        with CaptureQueriesContext(connection) as multiple:
+            eight = self.viewport(bounds, viewer)
+        self.assertEqual(len(eight["event_pins"][0]["events"]), 8)
+        self.assertEqual(len(multiple), len(single))
+
+    def test_viewport_batches_invites_and_preserves_private_and_host_access(self):
+        parent = Realm.objects.create(entity=Entity.objects.create(type="realm"), type="page", is_private=True,
+            name="Coffee rides", created_by=self.actor)
+        viewer = Account.objects.create(entity=Entity.objects.create(type="user"), username="pin-member",
+            email="pin-member@example.com")
+        public = self.series(parent=parent, host=parent.entity, place=self.place, announcement_audience="connections")
+        private = self.series(parent=parent, place=self.place, access=Series.Access.PRIVATE)
+        Follow.objects.create(follower=viewer.entity, followee=parent.entity, status=True)
+        now = timezone.now()
+        invited = Invite.objects.create(realm=public.realm, target_entity=viewer.entity, created_by=self.actor,
+            created_at=now - timedelta(minutes=1))
+        latest = Invite.objects.create(realm=public.realm, target_entity=viewer.entity, created_by=self.actor,
+            kind="request", created_at=now)
+        Invite.objects.create(realm=public.realm, target_entity=viewer.entity, created_by=self.actor,
+            status="revoked", created_at=now + timedelta(minutes=1))
+        Invite.objects.create(realm=private.realm, target_entity=viewer.entity, created_by=self.actor)
+        bounds = {"west": 120.9, "east": 121.1, "south": 14.5, "north": 14.65}
+
+        public_pin, = self.viewport(bounds, viewer)["event_pins"][0]["events"]
+        self.assertEqual(public_pin["id"], public.pk)
+        self.assertEqual((public_pin["attendance"], public_pin["invite_id"]), ("request_pending", str(latest.pk)))
+
+        invited.delete()
+        self.assertEqual(self.viewport(bounds, viewer)["event_pins"], [])
+
+        Member.objects.create(entity=viewer.entity, realm=private.realm, added_by=self.actor,
+            role=get_default_role("member", realm=private.realm))
+        private_pin, = self.viewport(bounds, viewer)["event_pins"][0]["events"]
+        self.assertEqual((private_pin["id"], private_pin["attendance"]), (private.pk, "joined"))
+
+        Follow.objects.filter(follower=viewer.entity, followee=parent.entity).update(status=False)
+        self.assertEqual(self.viewport(bounds, viewer)["event_pins"], [])
+        Follow.objects.filter(follower=viewer.entity, followee=parent.entity).update(status=True)
+        Invite.objects.create(realm=public.realm, target_entity=viewer.entity, created_by=self.actor)
+        self.assertEqual(len(self.viewport(bounds, viewer)["event_pins"][0]["events"]), 2)
+
+        Account.objects.filter(pk=viewer.pk).update(is_active=False)
+        self.assertEqual(self.viewport(bounds, viewer)["event_pins"], [])
+        Account.objects.filter(pk=viewer.pk).update(is_active=True)
+        Block.objects.create(blocker=self.actor, blocked=viewer.entity)
+        self.assertEqual(self.viewport(bounds, viewer)["event_pins"], [])
 
     def test_main_dropped_pin_matches_occurrence_venue_by_rounded_coordinates(self):
         Item.objects.filter(pk=self.raw.pk).update(priority=Item.Priority.MAIN)
